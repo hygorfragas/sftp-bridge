@@ -49,8 +49,24 @@ const PRIORITY_RANK: Record<TransferPriority, number> = {
   low: 2
 }
 
-const CHUNK_SIZE = 64 * 1024
+const SMALL_FILE_CHUNK_SIZE = 64 * 1024
+const LARGE_FILE_CHUNK_SIZE = 128 * 1024
+const SMALL_FILE_THRESHOLD = 512 * 1024
+const SMALL_FILE_CONCURRENCY = 2
+const PIPELINE_CONCURRENCY = 24
 const PART_SUFFIX = '.orca-sftp.part'
+
+type LocalFileHandle = Awaited<ReturnType<typeof openLocalFile>>
+
+async function readLocalRange(fd: LocalFileHandle, buf: Buffer, len: number, position: number): Promise<number> {
+  let filled = 0
+  while (filled < len) {
+    const { bytesRead } = await fd.read(buf, filled, len - filled, position + filled)
+    if (bytesRead <= 0) break
+    filled += bytesRead
+  }
+  return filled
+}
 
 export class TransferManager {
   private readonly transfers = new Map<string, InternalTransfer>()
@@ -223,6 +239,7 @@ export class TransferManager {
     if (!entry) return this.getSnapshot()
     if (entry.item.status === 'paused' || entry.item.status === 'error' || entry.item.status === 'cancelled') {
       entry.abortReason = null
+      entry.speedWindow = []
       entry.item.status = 'queued'
       entry.item.error = undefined
       entry.item.updatedAt = Date.now()
@@ -363,6 +380,7 @@ export class TransferManager {
       if (!next) break
       this.activeIds.add(next.item.id)
       next.abortReason = null
+      next.speedWindow = []
       next.item.status = 'running'
       next.item.error = undefined
       next.item.updatedAt = Date.now()
@@ -427,6 +445,12 @@ export class TransferManager {
 
       if (entry.abortReason === 'pause') {
         entry.item.status = 'paused'
+        if (entry.files) {
+          entry.item.bytesTransferred = Math.min(
+            entry.item.totalBytes,
+            entry.files.reduce((sum, f) => sum + (f.completed ? f.size : f.bytesDone), 0)
+          )
+        }
         entry.item.speedBps = 0
         entry.item.etaSeconds = null
       } else if (entry.abortReason === 'cancel') {
@@ -546,6 +570,62 @@ export class TransferManager {
     return tasks
   }
 
+  /**
+   * Executes chunked pipelined transfer over `[task.bytesDone, task.size)` with multiple SFTP
+   * packets in flight concurrently while maintaining exact contiguous checkpointing on pause.
+   */
+  private async runPipelinedChunks(
+    entry: InternalTransfer,
+    task: FileTask,
+    transferChunk: (buf: Buffer, offset: number, len: number) => Promise<number>
+  ): Promise<void> {
+    const startOffset = task.bytesDone
+    const remaining = task.size - startOffset
+    if (remaining <= 0) return
+
+    const chunkSize = task.size > SMALL_FILE_THRESHOLD ? LARGE_FILE_CHUNK_SIZE : SMALL_FILE_CHUNK_SIZE
+    const concurrency = task.size > SMALL_FILE_THRESHOLD ? PIPELINE_CONCURRENCY : SMALL_FILE_CONCURRENCY
+    const numChunks = Math.ceil(remaining / chunkSize)
+    const workerCount = Math.min(concurrency, numChunks)
+
+    let nextChunkIdx = 0
+    let contiguousIdx = 0
+    const completedChunks = new Set<number>()
+    let firstError: unknown = null
+
+    const runWorker = async () => {
+      const slotBuf = Buffer.allocUnsafe(chunkSize)
+      while (!entry.abortReason && !firstError) {
+        const idx = nextChunkIdx++
+        if (idx >= numChunks) break
+
+        const offset = startOffset + idx * chunkSize
+        const len = Math.min(chunkSize, task.size - offset)
+        try {
+          const moved = await transferChunk(slotBuf, offset, len)
+          if (entry.abortReason) break
+          if (moved <= 0) break
+
+          completedChunks.add(idx)
+          while (completedChunks.has(contiguousIdx)) {
+            completedChunks.delete(contiguousIdx)
+            contiguousIdx++
+          }
+          task.bytesDone = Math.min(task.size, startOffset + contiguousIdx * chunkSize)
+          this.recordProgress(entry, moved)
+        } catch (err) {
+          if (!firstError) firstError = err
+          break
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+    if (firstError && !entry.abortReason) {
+      throw firstError
+    }
+  }
+
   private async uploadSingleFile(
     entry: InternalTransfer,
     task: FileTask,
@@ -556,18 +636,14 @@ export class TransferManager {
     const remoteFlags =
       task.bytesDone > 0 ? SFTP_OPEN_FLAGS.WRITE_CREATE_RESUME : SFTP_OPEN_FLAGS.WRITE_CREATE_TRUNC
     const remoteHandle = await transport.openHandle(task.tempTargetPath, remoteFlags)
-    const buf = Buffer.allocUnsafe(CHUNK_SIZE)
 
     try {
-      while (task.bytesDone < task.size) {
-        if (entry.abortReason) return
-        const toRead = Math.min(CHUNK_SIZE, task.size - task.bytesDone)
-        const { bytesRead } = await localFd.read(buf, 0, toRead, task.bytesDone)
-        if (bytesRead <= 0) break
-        await transport.writeChunk(remoteHandle, buf, 0, bytesRead, task.bytesDone)
-        task.bytesDone += bytesRead
-        this.recordProgress(entry, bytesRead)
-      }
+      await this.runPipelinedChunks(entry, task, async (buf, offset, len) => {
+        const bytesRead = await readLocalRange(localFd, buf, len, offset)
+        if (bytesRead <= 0) return 0
+        await transport.writeChunk(remoteHandle, buf, 0, bytesRead, offset)
+        return bytesRead
+      })
     } finally {
       await localFd.close().catch(() => undefined)
       await transport.closeHandle(remoteHandle).catch(() => undefined)
@@ -622,17 +698,25 @@ export class TransferManager {
     const remoteHandle = await transport.openHandle(task.sourcePath, SFTP_OPEN_FLAGS.READ)
     const localFlags = task.bytesDone > 0 ? 'r+' : 'w'
     const localFd = await openLocalFile(task.tempTargetPath, localFlags)
-    const buf = Buffer.allocUnsafe(CHUNK_SIZE)
 
     try {
-      while (true) {
-        if (entry.abortReason) return
-        const bytesRead = await transport.readChunk(remoteHandle, buf, 0, CHUNK_SIZE, task.bytesDone)
-        if (bytesRead <= 0) break
-        await localFd.write(buf, 0, bytesRead, task.bytesDone)
-        task.bytesDone += bytesRead
-        this.recordProgress(entry, bytesRead)
-      }
+      await this.runPipelinedChunks(entry, task, async (buf, offset, len) => {
+        let filled = 0
+        while (filled < len) {
+          if (entry.abortReason) break
+          const bytesRead = await transport.readChunk(
+            remoteHandle,
+            buf,
+            filled,
+            len - filled,
+            offset + filled
+          )
+          if (bytesRead <= 0) break
+          await localFd.write(buf, filled, bytesRead, offset + filled)
+          filled += bytesRead
+        }
+        return filled
+      })
     } finally {
       await localFd.close().catch(() => undefined)
       await transport.closeHandle(remoteHandle).catch(() => undefined)
@@ -646,7 +730,7 @@ export class TransferManager {
     }
   }
 
-  /** Streams 64 KB chunks directly from Remote A SFTP to Remote B SFTP without local temp files. */
+  /** Streams chunks in parallel directly from Remote A SFTP to Remote B SFTP without local temp files. */
   private async transferRemoteToRemoteFile(
     entry: InternalTransfer,
     task: FileTask,
@@ -658,17 +742,25 @@ export class TransferManager {
     const dstFlags =
       task.bytesDone > 0 ? SFTP_OPEN_FLAGS.WRITE_CREATE_RESUME : SFTP_OPEN_FLAGS.WRITE_CREATE_TRUNC
     const dstHandle = await targetTransport.openHandle(task.tempTargetPath, dstFlags)
-    const buf = Buffer.allocUnsafe(CHUNK_SIZE)
 
     try {
-      while (true) {
-        if (entry.abortReason) return
-        const bytesRead = await sourceTransport.readChunk(srcHandle, buf, 0, CHUNK_SIZE, task.bytesDone)
-        if (bytesRead <= 0) break
-        await targetTransport.writeChunk(dstHandle, buf, 0, bytesRead, task.bytesDone)
-        task.bytesDone += bytesRead
-        this.recordProgress(entry, bytesRead)
-      }
+      await this.runPipelinedChunks(entry, task, async (buf, offset, len) => {
+        let filled = 0
+        while (filled < len) {
+          if (entry.abortReason) break
+          const bytesRead = await sourceTransport.readChunk(
+            srcHandle,
+            buf,
+            filled,
+            len - filled,
+            offset + filled
+          )
+          if (bytesRead <= 0) break
+          await targetTransport.writeChunk(dstHandle, buf, filled, bytesRead, offset + filled)
+          filled += bytesRead
+        }
+        return filled
+      })
     } finally {
       await sourceTransport.closeHandle(srcHandle).catch(() => undefined)
       await targetTransport.closeHandle(dstHandle).catch(() => undefined)

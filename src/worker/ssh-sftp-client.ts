@@ -192,8 +192,8 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
 
     const chanInfo = {
       type: 'session',
-      incoming: { id: 0, window: 2 * 1024 * 1024, packetSize: 256 * 1024, state: 'open' },
-      outgoing: { id: 0, window: 2 * 1024 * 1024, packetSize: 256 * 1024, state: 'open' }
+      incoming: { id: 0, window: 8 * 1024 * 1024, packetSize: 512 * 1024, state: 'open' },
+      outgoing: { id: 0, window: 8 * 1024 * 1024, packetSize: 512 * 1024, state: 'open' }
     }
 
     let sftpInstance: SftpLike & {
@@ -202,6 +202,9 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
       _waitWindow?: boolean
       _chunkcb?: () => void
     }
+
+    let pendingWindowBytes = 0
+    let drainArmed = false
 
     const fakeClient = {
       _protocol: {
@@ -212,13 +215,21 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
           if (ok) {
             chanInfo.outgoing.window += data.length
           } else {
-            proc.stdin.once('drain', () => {
-              chanInfo.outgoing.window += data.length
-              if (sftpInstance._waitWindow) {
-                sftpInstance._waitWindow = false
-                sftpInstance._chunkcb?.()
-              }
-            })
+            pendingWindowBytes += data.length
+            if (!drainArmed) {
+              drainArmed = true
+              proc.stdin.once('drain', () => {
+                drainArmed = false
+                if (pendingWindowBytes > 0) {
+                  chanInfo.outgoing.window += pendingWindowBytes
+                  pendingWindowBytes = 0
+                }
+                if (sftpInstance._waitWindow) {
+                  sftpInstance._waitWindow = false
+                  sftpInstance._chunkcb?.()
+                }
+              })
+            }
           }
         },
         channelClose() {

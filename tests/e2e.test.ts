@@ -514,3 +514,59 @@ test('E2E: multi-host live hostStates + Remote A <-> Remote B streaming transfer
     await srvB.close()
   }
 })
+
+test('E2E: pipelined upload & download of >1MB binary over real SFTP v3 preserves byte integrity', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sftp-bridge-e2e-pipe-'))
+  const srv = await startTestSftpServer()
+  try {
+    const size = 1500 * 1024 // 1.5 MB (> 512 KB pipeline threshold)
+    const srcBuf = Buffer.alloc(size)
+    for (let i = 0; i < size; i += 1024) {
+      srcBuf[i] = (i >> 10) & 0xff
+      srcBuf[i + 512] = 0xa5
+    }
+    const localSrc = join(dir, 'archive.zip')
+    const downloadDir = join(dir, 'out')
+    await writeFile(localSrc, srcBuf)
+
+    const worker = await mountWorker(workerMod, {
+      host: mockHost({
+        results: { 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true } }
+      })
+    })
+    const saved = await worker.request('hosts.save', {
+      name: 'Pipeline Server',
+      hostname: '127.0.0.1',
+      port: srv.port,
+      username: 'tester',
+      authMethod: 'password',
+      password: srv.password,
+      defaultRemotePath: '/root'
+    })
+    await worker.request('connection.connect', { hostId: saved.host.id })
+
+    await worker.request('transfers.enqueue', {
+      hostId: saved.host.id,
+      direction: 'upload',
+      items: [{ sourcePath: localSrc, targetDir: '/root', isDirectory: false, name: 'archive.zip', size }]
+    })
+    await waitUntil(async () => (await worker.request('transfers.list')).snapshot.completedCount >= 1)
+    assert.ok(srv.files.get('/root/archive.zip')?.data.equals(srcBuf))
+
+    await worker.request('transfers.enqueue', {
+      hostId: saved.host.id,
+      direction: 'download',
+      items: [{ sourcePath: '/root/archive.zip', targetDir: downloadDir, isDirectory: false, name: 'archive.zip', size }]
+    })
+    await waitUntil(async () => (await worker.request('transfers.list')).snapshot.completedCount >= 2)
+    const downloaded = await readFile(join(downloadDir, 'archive.zip'))
+    assert.ok(downloaded.equals(srcBuf))
+
+    await worker.request('connection.disconnect', {})
+    assert.equal(worker.refusals.length, 0)
+    await worker.deactivate()
+  } finally {
+    await srv.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

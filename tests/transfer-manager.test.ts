@@ -350,3 +350,44 @@ test('TransferManager streams Remote A -> Remote B in memory with pause/resume a
   assert.ok(destBuf && destBuf.equals(payload))
   assert.equal(transportB.files.get('/opt/dest/bundle.bin.bak')?.toString('utf8'), 'OLD-BETA-CONTENT')
 })
+
+test('TransferManager pipelines large files (>512 KB) to bypass high-RTT stop-and-wait latency', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sftp-bridge-pipe-'))
+  try {
+    // Simulate 35 ms network RTT per writeChunk; 2 MB sequential would take >= 560ms (16x35ms),
+    // while 24x pipelined 128 KB chunks finishes in ~1-2 RTTs (< 200ms)!
+    const transport = createMemoryTransport(35)
+    const size = 2 * 1024 * 1024
+    const payload = Buffer.alloc(size)
+    for (let i = 0; i < size; i += 4096) {
+      payload[i] = (i / 4096) & 0xff
+      payload[i + 1] = 0x7f
+    }
+    const localSrc = join(dir, 'large.zip')
+    await writeFile(localSrc, payload)
+
+    const manager = new TransferManager(
+      {
+        getTransport: async () => transport,
+        onSnapshot: () => {}
+      },
+      1
+    )
+
+    const t0 = Date.now()
+    manager.enqueue({
+      hostId: 'test-host',
+      hostName: 'Test Host',
+      direction: 'upload',
+      items: [{ sourcePath: localSrc, targetDir: '/remote', isDirectory: false, name: 'large.zip', size }]
+    })
+
+    await waitFor(() => manager.getSnapshot().completedCount === 1, 3000)
+    const elapsedMs = Date.now() - t0
+    assert.ok(elapsedMs < 260, `Expected pipelined upload to finish fast (<260ms), took ${elapsedMs}ms`)
+    const uploaded = transport.files.get('/remote/large.zip')
+    assert.ok(uploaded && uploaded.equals(payload))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

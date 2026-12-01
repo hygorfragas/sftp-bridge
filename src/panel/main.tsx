@@ -950,8 +950,8 @@ function App() {
         return
       }
 
-      // Path B: Isolated sandbox frame -> stream in 256 KB base64 chunks
-      const CHUNK = 256 * 1024
+      // Path B: Isolated sandbox frame -> stay safely under Orca's 64 KiB JSON request limit & pipeline writes
+      const CHUNK = 40 * 1024
       let uploaded = 0
       try {
         for (const file of files) {
@@ -964,19 +964,24 @@ function App() {
           })
           try {
             const buf = new Uint8Array(await file.arrayBuffer())
-            let offset = 0
-            while (offset < buf.length) {
-              const slice = buf.subarray(offset, Math.min(buf.length, offset + CHUNK))
-              let binary = ''
-              for (let i = 0; i < slice.length; i++) binary += String.fromCharCode(slice[i])
-              const dataBase64 = btoa(binary)
-              await requestWorker('fs.uploadChunkWrite', {
-                uploadId: init.uploadId,
-                offset,
-                dataBase64
-              })
-              offset += slice.length
-            }
+            let nextOff = 0
+            const workers = Array.from({ length: 4 }, async () => {
+              while (true) {
+                const offset = nextOff
+                nextOff += CHUNK
+                if (offset >= buf.length) break
+                const slice = buf.subarray(offset, Math.min(buf.length, offset + CHUNK))
+                let binary = ''
+                for (let i = 0; i < slice.length; i++) binary += String.fromCharCode(slice[i])
+                const dataBase64 = btoa(binary)
+                await requestWorker('fs.uploadChunkWrite', {
+                  uploadId: init.uploadId,
+                  offset,
+                  dataBase64
+                })
+              }
+            })
+            await Promise.all(workers)
             await requestWorker('fs.uploadChunkFinish', { uploadId: init.uploadId })
             uploaded++
           } catch (innerErr) {
