@@ -10,6 +10,7 @@ import '../src/protocol.ts'
 import {
   appendKnownHost,
   checkHostKey,
+  hashKnownHostName,
   hostMatches,
   knownHostsName,
   knownKeyTypes,
@@ -44,10 +45,13 @@ function fakeBlob(type: string, payload: string): Buffer {
   return Buffer.concat([len, t, plen, p])
 }
 
-function hashedHost(name: string): string {
-  const salt = randomBytes(20)
+function hashedWithSalt(name: string, salt: Buffer): string {
   const hash = createHmac('sha1', salt).update(name).digest()
   return `|1|${salt.toString('base64')}|${hash.toString('base64')}`
+}
+
+function hashedHost(name: string): string {
+  return hashedWithSalt(name, randomBytes(20))
 }
 
 const ED_A = fakeBlob('ssh-ed25519', 'key-a')
@@ -77,6 +81,11 @@ test('hostMatches handles plain names, comma lists, wildcards, negation and hash
   assert.ok(hostMatches('[10.0.0.5]:2222', hashedHost('[10.0.0.5]:2222')))
   assert.ok(!hostMatches('[10.0.0.5]:2223', hashedHost('[10.0.0.5]:2222')))
   assert.ok(!hostMatches('example.com', '|1|bad|entry'))
+  // Our own hashed names match like OpenSSH's (fresh salt each time).
+  const hashed = hashKnownHostName('[10.0.0.5]:2222')
+  assert.ok(hostMatches('[10.0.0.5]:2222', hashed))
+  assert.notEqual(hashed, hashKnownHostName('[10.0.0.5]:2222'))
+  assert.equal(hashKnownHostName('example.com', Buffer.alloc(20, 1)), hashedWithSalt('example.com', Buffer.alloc(20, 1)))
 })
 
 test('checkHostKey: plain, hashed and port entries match; differing key is "changed"; unknown host is "unknown"', () => {

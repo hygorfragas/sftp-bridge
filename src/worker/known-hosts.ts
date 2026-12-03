@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { appendFile, mkdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -93,6 +93,15 @@ function matchPattern(name: string, pattern: string): boolean {
   return new RegExp(`${regex}$`, 's').test(name)
 }
 
+/**
+ * OpenSSH's hashed known_hosts name (`HashKnownHosts yes`): `|1|base64(salt)|base64(HMAC-SHA1(salt, name))`
+ * with a fresh 20-byte salt; `name` is what `knownHostsName` returns (`[host]:port` for other ports).
+ */
+export function hashKnownHostName(name: string, salt: Buffer = randomBytes(20)): string {
+  const hash = createHmac('sha1', salt).update(name).digest()
+  return `|1|${salt.toString('base64')}|${hash.toString('base64')}`
+}
+
 function matchHashedHost(name: string, entry: string): boolean {
   // |1|base64(salt)|base64(HMAC-SHA1(salt, name))
   const parts = entry.split('|')
@@ -173,15 +182,19 @@ async function readKnownHosts(path: string): Promise<string> {
   }
 }
 
-/** Appends `name keytype base64` to known_hosts, creating `~/.ssh` (0700) and the file (0600). */
-export async function appendKnownHost(path: string, name: string, keyBlob: Buffer): Promise<void> {
+/**
+ * Appends `name keytype base64` to known_hosts, creating `~/.ssh` (0700) and the file (0600).
+ * With `hashName` the name is written hashed, like OpenSSH with `HashKnownHosts yes`.
+ */
+export async function appendKnownHost(path: string, name: string, keyBlob: Buffer, hashName = false): Promise<void> {
   const keyType = sshKeyType(keyBlob)
   if (!keyType) throw new Error('Invalid SSH host key blob')
   // The umask can only clear bits, so new files never end up more permissive than this.
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   const existing = await readKnownHosts(path)
   const prefix = existing && !existing.endsWith('\n') ? '\n' : ''
-  await appendFile(path, `${prefix}${name} ${keyType} ${keyBlob.toString('base64')}\n`, { mode: 0o600 })
+  const recordedName = hashName ? hashKnownHostName(name) : name
+  await appendFile(path, `${prefix}${recordedName} ${keyType} ${keyBlob.toString('base64')}\n`, { mode: 0o600 })
 }
 
 export type HostKeyDecision =
@@ -210,7 +223,7 @@ export interface HostKeyCheck {
   serverHostKeyAlgorithms: string[]
   /** Checks the presented key against all known_hosts files. */
   verify(keyBlob: Buffer): HostKeyVerdict
-  /** Records the key for this host in `path`. */
+  /** Records the key for this host in `path` (name hashed when `hashNames` was requested). */
   record(keyBlob: Buffer): Promise<void>
 }
 
@@ -222,7 +235,8 @@ export async function prepareHostKeyCheck(
   host: string,
   port: number,
   availableAlgorithms: readonly string[],
-  files: string | readonly string[] = defaultKnownHostsPath()
+  files: string | readonly string[] = defaultKnownHostsPath(),
+  options: { hashNames?: boolean } = {}
 ): Promise<HostKeyCheck> {
   const paths = typeof files === 'string' ? [files] : files.length ? [...files] : [defaultKnownHostsPath()]
   const name = knownHostsName(host, port)
@@ -245,7 +259,7 @@ export async function prepareHostKeyCheck(
     verify: (keyBlob) => checkHostKey(entries, name, keyBlob),
     async record(keyBlob) {
       try {
-        await appendKnownHost(paths[0], name, keyBlob)
+        await appendKnownHost(paths[0], name, keyBlob, options.hashNames === true)
       } catch {
         // Like OpenSSH ("Failed to add the host to the list of known hosts"), a key that
         // cannot be recorded does not block a first connection.

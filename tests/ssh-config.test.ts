@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -9,7 +10,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { Server as Ssh2ServerType, utils as Ssh2Utils } from 'ssh2'
 import '../src/protocol.ts'
 import { mergeDiscoveredHosts } from '../src/worker/host-discovery.ts'
-import { hostKeyDecision } from '../src/worker/known-hosts.ts'
+import { hostKeyDecision, hostMatches, parseKnownHosts } from '../src/worker/known-hosts.ts'
 import { effectiveHostKeyPolicy, parseSshG, resolveSshConfig } from '../src/worker/ssh-config.ts'
 import * as workerMod from '../dist/worker.mjs'
 import { type FakeSsh, installFakeSsh } from './fake-ssh.ts'
@@ -35,12 +36,15 @@ test('parseSshG reads user, StrictHostKeyChecking (as ssh -G prints it) and know
         `stricthostkeychecking ${strict}`,
         'globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2',
         'userknownhostsfile ~/.ssh/known_hosts /srv/kh2',
-        'identityfile ~/.ssh/id_ed25519'
+        'identityfile ~/.ssh/id_ed25519',
+        'hashknownhosts yes'
       ].join('\n')
     )
   const parsed = sample('accept-new')
   assert.equal(parsed.user, 'deploy')
   assert.equal(parsed.strictHostKeyChecking, 'accept-new')
+  assert.equal(parsed.hashKnownHosts, true)
+  assert.equal(parseSshG('hashknownhosts no').hashKnownHosts, false)
   assert.equal(parsed.userKnownHostsFiles.length, 2)
   assert.ok(!parsed.userKnownHostsFiles[0].startsWith('~'), '~ is expanded')
   assert.ok(parsed.userKnownHostsFiles[0].endsWith(join('.ssh', 'known_hosts')))
@@ -382,6 +386,62 @@ test('E2E ssh2: new keys go to the first UserKnownHostsFile from ssh -G', async 
       })
       assert.equal(await readFile(custom, 'utf8'), `${srv.hostKeyLine(`[127.0.0.1]:${srv.port}`)}\n`)
       await assert.rejects(() => stat(join(home, '.ssh', 'known_hosts')), /ENOENT/)
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+/** Runs `ssh-keygen -F name -f file` (reads only that file); null when ssh-keygen is not installed. */
+function sshKeygenFind(name: string, file: string): Promise<{ found: boolean; output: string } | null> {
+  return new Promise((resolve) => {
+    execFile('ssh-keygen', ['-F', name, '-f', file], (err, stdout) => {
+      if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') resolve(null)
+      else resolve({ found: !err, output: stdout })
+    })
+  })
+}
+
+test('E2E ssh2: with HashKnownHosts yes new entries are hashed like OpenSSH', async () => {
+  const srv = await startServer('password')
+  try {
+    await withEnv({}, async (home) => {
+      const kh = join(home, '.ssh', 'known_hosts')
+      const name = `[127.0.0.1]:${srv.port}`
+      await fake.setConfig('default', [
+        'user tester',
+        'stricthostkeychecking ask',
+        `userknownhostsfile ${kh}`,
+        'hashknownhosts yes'
+      ])
+      await withWorker(async (worker) => {
+        const saved = await worker.request('hosts.save', {
+          name: 'Hashed',
+          hostname: '127.0.0.1',
+          port: srv.port,
+          username: 'tester',
+          authMethod: 'password',
+          password: srv.password
+        })
+        await worker.request('connection.connect', { hostId: saved.host.id })
+        const text = await readFile(kh, 'utf8')
+        assert.ok(!text.includes('127.0.0.1'), 'the host name is not written in clear text')
+        const entries = parseKnownHosts(text)
+        assert.equal(entries.length, 1)
+        assert.match(entries[0].hosts, /^\|1\|[A-Za-z0-9+/]{27}=\|[A-Za-z0-9+/]{27}=$/)
+        assert.ok(hostMatches(name, entries[0].hosts), 'hash is HMAC-SHA1 of [host]:port')
+        assert.equal(`${entries[0].hosts} ${srv.hostKeyLine('x').split(' ').slice(1).join(' ')}\n`, text)
+
+        // The hashed entry is recognized on the next connection and not written again.
+        await worker.request('connection.connect', { hostId: saved.host.id, forceReconnect: true })
+        assert.equal(await readFile(kh, 'utf8'), text)
+
+        const keygen = await sshKeygenFind(name, kh)
+        if (keygen) {
+          assert.ok(keygen.found, 'ssh-keygen -F finds the hashed entry')
+          assert.ok(keygen.output.includes(srv.hostKeyLine('x').split(' ')[2]))
+        }
+      })
     })
   } finally {
     await srv.close()

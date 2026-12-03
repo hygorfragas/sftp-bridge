@@ -481,7 +481,9 @@ async function createSsh2Session(
   const passwordAuth = profile.authMethod === 'password'
 
   // Verify the server's host key against known_hosts before any credentials are sent.
-  const hostKeyCheck = await prepareHostKeyCheck(host, port, DEFAULT_SERVER_HOST_KEY as string[], knownHostsFiles)
+  const hostKeyCheck = await prepareHostKeyCheck(host, port, DEFAULT_SERVER_HOST_KEY as string[], knownHostsFiles, {
+    hashNames: sshConfig?.hashKnownHosts === true
+  })
   let hostKeyError: Error | null = null
 
   const config: ConnectConfig = {

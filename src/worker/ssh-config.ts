@@ -21,6 +21,8 @@ export interface EffectiveSshConfig {
   /** `UserKnownHostsFile` entries in order; the first one is where OpenSSH records new keys. */
   userKnownHostsFiles: string[]
   globalKnownHostsFiles: string[]
+  /** `HashKnownHosts`: record new known_hosts names hashed. */
+  hashKnownHosts: boolean
 }
 
 export function parseStrictHostKeyChecking(value: string | undefined): StrictHostKeyChecking | undefined {
@@ -68,7 +70,8 @@ export function parseSshG(output: string): EffectiveSshConfig {
     user: values.get('user') || undefined,
     strictHostKeyChecking: parseStrictHostKeyChecking(values.get('stricthostkeychecking')),
     userKnownHostsFiles: fileList(values.get('userknownhostsfile')),
-    globalKnownHostsFiles: fileList(values.get('globalknownhostsfile'))
+    globalKnownHostsFiles: fileList(values.get('globalknownhostsfile')),
+    hashKnownHosts: values.get('hashknownhosts')?.toLowerCase() === 'yes'
   }
 }
 
