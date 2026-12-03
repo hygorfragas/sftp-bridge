@@ -1,9 +1,12 @@
 import type {
   ArchiveFormat,
   BookmarkEntry,
+  CompressCheckResult,
   ConflictDiffResult,
   ConnectionStatus,
   EditorFilePayload,
+  ExtractCheckResult,
+  ExtractMode,
   FileEntry,
   HostProfile,
   HostSftpState,
@@ -143,9 +146,23 @@ declare module 'orca' {
         names: string[]
         archiveName: string
         format: ArchiveFormat
+        /** Replace an existing archive of the same name. Without it, an existing archive is never touched. */
+        replace?: boolean
         hostId?: string
       }
       output: { archivePath: string }
+    }
+    /** Resolves the archive name and reports whether it already exists (no changes on disk). */
+    'fs.compressCheck': {
+      input: {
+        side: Side
+        cwd: string
+        names: string[]
+        archiveName: string
+        format: ArchiveFormat
+        hostId?: string
+      }
+      output: CompressCheckResult
     }
     'fs.extract': {
       input: {
@@ -153,9 +170,24 @@ declare module 'orca' {
         archivePath: string
         destinationDir: string
         createSubfolder?: boolean
+        /** Name of the subfolder (default: the archive name without extension). */
+        subfolderName?: string
+        /** Existing files: 'keep' (default) skips them, 'overwrite' replaces them. */
+        mode?: ExtractMode
         hostId?: string
       }
       output: { extractedTo: string }
+    }
+    /** Lists the archive and reports which entries already exist in the target (no changes on disk). */
+    'fs.extractCheck': {
+      input: {
+        side: Side
+        archivePath: string
+        destinationDir: string
+        createSubfolder?: boolean
+        hostId?: string
+      }
+      output: ExtractCheckResult
     }
 
     // Quick text editor

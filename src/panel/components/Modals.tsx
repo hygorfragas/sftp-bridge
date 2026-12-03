@@ -1,10 +1,12 @@
-import { useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { formatBytes, formatTimestamp } from '../../shared/file-utils.ts'
 import { t } from '../../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
   AuthMethod,
+  CompressCheckResult,
   ConflictDiffResult,
+  ExtractCheckResult,
   FileEntry,
   HostProfile,
   PaneId,
@@ -23,6 +25,24 @@ export type ModalState =
   | { kind: 'rename'; paneId: PaneId; side: Side; entry: FileEntry }
   | { kind: 'chmod'; paneId: PaneId; side: Side; entry: FileEntry }
   | { kind: 'compress'; paneId: PaneId; side: Side; entries: FileEntry[]; defaultFormat: ArchiveFormat }
+  | {
+      kind: 'compressConflict'
+      paneId: PaneId
+      side: Side
+      cwd: string
+      entries: FileEntry[]
+      format: ArchiveFormat
+      check: CompressCheckResult
+    }
+  | {
+      kind: 'extractConflict'
+      paneId: PaneId
+      side: Side
+      entry: FileEntry
+      destinationDir: string
+      createSubfolder: boolean
+      check: ExtractCheckResult
+    }
   | { kind: 'delete'; paneId: PaneId; side: Side; entries: FileEntry[] }
   | {
       kind: 'conflict'
@@ -310,7 +330,8 @@ export function CompressModal({
   side: Side
   entries: FileEntry[]
   defaultFormat: ArchiveFormat
-  onConfirm: (archiveName: string, format: ArchiveFormat) => Promise<void>
+  /** Resolves to `false` when another dialog took over, so this one must not close it. */
+  onConfirm: (archiveName: string, format: ArchiveFormat) => Promise<boolean | void>
   onClose: () => void
 }) {
   const baseName = entries.length === 1 ? entries[0].name : `archive-${new Date().toISOString().slice(0, 10)}`
@@ -328,8 +349,7 @@ export function CompressModal({
     setBusy(true)
     setError(null)
     try {
-      await onConfirm(archiveName.trim(), format)
-      onClose()
+      if ((await onConfirm(archiveName.trim(), format)) !== false) onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -377,6 +397,218 @@ export function CompressModal({
           </button>
         </div>
       </form>
+    </div>
+  )
+}
+
+/** Focuses the element once after mount (the `autofocus` attribute is unreliable for late-mounted dialogs). */
+function useInitialFocus<T extends HTMLElement>() {
+  const ref = useRef<T>(null)
+  useEffect(() => {
+    ref.current?.focus()
+  }, [])
+  return ref
+}
+
+/**
+ * Shown before compressing when the archive name already exists. The default action keeps the
+ * existing archive and uses another (free) name; replacing it is an explicit, separate choice.
+ */
+export function CompressConflictModal({
+  check,
+  onReplace,
+  onUseName,
+  onClose
+}: {
+  check: CompressCheckResult
+  onReplace: () => Promise<void>
+  /** Resolves to `false` when the new name exists too (the dialog then shows that conflict). */
+  onUseName: (name: string) => Promise<boolean | void>
+  onClose: () => void
+}) {
+  const [name, setName] = useState(check.suggestedName || '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const inputRef = useInitialFocus<HTMLInputElement>()
+
+  const run = async (fn: () => Promise<boolean | void>) => {
+    setBusy(true)
+    setError(null)
+    try {
+      if ((await fn()) !== false) onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submit = (e: Event) => {
+    e.preventDefault()
+    if (!name.trim()) {
+      setError(t('dialogs.compress.errorNameRequired'))
+      return
+    }
+    void run(async () => {
+      const done = await onUseName(name.trim())
+      // Still open: the new name exists too (the dialog re-opens for it, or stays if it is the same name).
+      if (done === false) setError(t('dialogs.compressConflict.nameExists'))
+      return done
+    })
+  }
+
+  return (
+    <div class="modal-backdrop" onClick={onClose}>
+      <form class="modal-card conflict-modal-card" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+        <div class="conflict-modal-head">
+          <h3>{t('dialogs.compressConflict.title')}</h3>
+          <p class="modal-desc">{t('dialogs.compressConflict.description', { name: check.archiveName })}</p>
+        </div>
+        <div class="field">
+          <label>{t('dialogs.compressConflict.newName')}</label>
+          <input ref={inputRef} value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} />
+        </div>
+        {error && <div style={{ color: 'var(--danger)', fontSize: '11.5px' }}>{error}</div>}
+        <div class="modal-actions">
+          <button type="button" class="btn ghost" style={{ marginRight: 'auto' }} disabled={busy} onClick={onClose}>
+            {t('dialogs.common.cancel')}
+          </button>
+          <button
+            type="button"
+            class="btn danger"
+            disabled={busy}
+            title={t('dialogs.compressConflict.replaceTitle', { name: check.archiveName })}
+            onClick={() => void run(onReplace)}
+          >
+            {t('dialogs.compressConflict.replace')}
+          </button>
+          <button type="submit" class="btn primary" disabled={busy || !name.trim()}>
+            {t('dialogs.compressConflict.useName')}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+/**
+ * Shown before extracting when files of the archive already exist in the target folder, or when
+ * the archive's contents could not be checked. Every choice except "Overwrite" leaves existing
+ * files untouched; the safest one (a new folder) has the initial focus.
+ */
+export function ExtractConflictModal({
+  archiveName,
+  check,
+  onOverwrite,
+  onKeepExisting,
+  onNewFolder,
+  onClose
+}: {
+  archiveName: string
+  check: ExtractCheckResult
+  onOverwrite: () => Promise<void>
+  onKeepExisting: () => Promise<void>
+  onNewFolder: (folderName: string) => Promise<void>
+  onClose: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const newFolderRef = useInitialFocus<HTMLButtonElement>()
+  const keepRef = useRef<HTMLButtonElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  // A single .gz holds exactly one file: "keep existing" would extract nothing.
+  const canKeep = !(check.archiveType === 'gz' && check.checked)
+  const folder = check.suggestedSubfolder
+  const hiddenCount = Math.max(0, check.conflictCount - check.conflicts.length)
+
+  useEffect(() => {
+    if (!folder) (canKeep ? keepRef : cancelRef).current?.focus()
+  }, [])
+
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true)
+    setError(null)
+    try {
+      await fn()
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div class="modal-backdrop" onClick={onClose}>
+      <div class="modal-card conflict-modal-card" style={{ maxWidth: '460px' }} onClick={(e) => e.stopPropagation()}>
+        <div class="conflict-modal-head">
+          <h3>{check.checked ? t('dialogs.extractConflict.title') : t('dialogs.extractConflict.titleUnchecked')}</h3>
+          <p class="modal-desc">
+            {check.checked
+              ? check.conflictCount > 0
+                ? t('dialogs.extractConflict.description', { count: check.conflictCount, name: archiveName, target: check.targetDir })
+                : t('dialogs.extractConflict.noConflictsSoFar', { name: archiveName, target: check.targetDir })
+              : check.uncheckedReason === 'toolMissing'
+                ? t('dialogs.extractConflict.uncheckedToolMissing', { name: archiveName, target: check.targetDir })
+                : t('dialogs.extractConflict.uncheckedFailed', { name: archiveName, target: check.targetDir })}
+          </p>
+        </div>
+
+        {check.conflicts.length > 0 && (
+          <ul class="archive-conflict-list">
+            {check.conflicts.map((p) => (
+              <li key={p} title={p}>
+                {p}
+              </li>
+            ))}
+          </ul>
+        )}
+        {hiddenCount > 0 && <p class="modal-desc">{t('dialogs.extractConflict.andMore', { count: hiddenCount })}</p>}
+        {check.truncated && (
+          <p class="modal-desc">{t('dialogs.extractConflict.truncated', { count: check.entriesChecked })}</p>
+        )}
+        {check.unsafeCount > 0 && (
+          <p class="modal-desc">{t('dialogs.extractConflict.unsafeEntries', { count: check.unsafeCount })}</p>
+        )}
+
+        {error && <div style={{ color: 'var(--danger)', fontSize: '11.5px' }}>{error}</div>}
+
+        <div class="modal-actions">
+          <button ref={cancelRef} class="btn ghost" style={{ marginRight: 'auto' }} disabled={busy} onClick={onClose}>
+            {t('dialogs.common.cancel')}
+          </button>
+          <button
+            class="btn danger"
+            disabled={busy}
+            title={t('dialogs.extractConflict.overwriteTitle')}
+            onClick={() => void run(onOverwrite)}
+          >
+            {t('dialogs.extractConflict.overwrite')}
+          </button>
+          {canKeep && (
+            <button
+              ref={keepRef}
+              class="btn"
+              disabled={busy}
+              title={t('dialogs.extractConflict.keepTitle')}
+              onClick={() => void run(onKeepExisting)}
+            >
+              {t('dialogs.extractConflict.keep')}
+            </button>
+          )}
+          {folder && (
+            <button
+              ref={newFolderRef}
+              class="btn primary"
+              disabled={busy}
+              title={t('dialogs.extractConflict.newFolderTitle', { folder })}
+              onClick={() => void run(() => onNewFolder(folder))}
+            >
+              {t('dialogs.extractConflict.newFolder', { folder })}
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   )
 }

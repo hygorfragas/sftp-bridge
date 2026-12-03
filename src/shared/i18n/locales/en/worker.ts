@@ -108,5 +108,10 @@ export default {
   'worker.archive.toolMissingOnServer': 'The \'{tool}\' tool is not installed on the server.',
   'worker.archive.toolNotFound': 'The \'{tool}\' tool was not found.',
   'worker.archive.toolMissing': 'The \'{tool}\' tool is not installed.',
-  'worker.archive.toolsMissing': 'Neither \'{tool}\' nor \'{alt}\' is installed.'
+  'worker.archive.toolsMissing': 'Neither \'{tool}\' nor \'{alt}\' is installed.',
+  'worker.archive.outputIsInput': 'The archive "{name}" would replace one of the items being compressed. Choose another name.',
+  'worker.archive.targetExists': '"{name}" already exists and was left unchanged.',
+  'worker.archive.targetIsFolder': '"{name}" is a folder and cannot be replaced.',
+  'worker.archive.invalidFolderName': 'Invalid folder name: "{name}"',
+  'worker.archive.commandFailed': 'The archive command failed.'
 }

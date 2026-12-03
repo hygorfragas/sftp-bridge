@@ -1,4 +1,12 @@
-import type { ArchiveFormat, EditorFilePayload, FileEntry, SearchResultEntry } from '../shared/types.ts'
+import type {
+  ArchiveFormat,
+  CompressCheckResult,
+  EditorFilePayload,
+  ExtractCheckResult,
+  ExtractMode,
+  FileEntry,
+  SearchResultEntry
+} from '../shared/types.ts'
 
 export interface TailHandle {
   stop: () => void
@@ -35,8 +43,15 @@ export interface RemoteTransport {
   writeChunk(handle: Buffer, buffer: Buffer, offset: number, length: number, position: number): Promise<void>
   closeHandle(handle: Buffer): Promise<void>
   unlink(remotePath: string): Promise<void>
-  compress(cwd: string, names: string[], archiveName: string, format: ArchiveFormat): Promise<string>
-  extract(archivePath: string, destinationDir: string, createSubfolder?: boolean): Promise<string>
+  compress(cwd: string, names: string[], archiveName: string, format: ArchiveFormat, replace?: boolean): Promise<string>
+  checkCompress(cwd: string, names: string[], archiveName: string, format: ArchiveFormat): Promise<CompressCheckResult>
+  extract(
+    archivePath: string,
+    destinationDir: string,
+    createSubfolder?: boolean,
+    options?: { mode?: ExtractMode; subfolderName?: string }
+  ): Promise<string>
+  checkExtract(archivePath: string, destinationDir: string, createSubfolder?: boolean): Promise<ExtractCheckResult>
   searchRecursive(rootPath: string, query: string, maxResults?: number): Promise<{ results: SearchResultEntry[]; truncated: boolean }>
   startTail(
     remotePath: string,

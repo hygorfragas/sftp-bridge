@@ -102,5 +102,10 @@ export default {
   'worker.archive.toolMissingOnServer': 'Das Tool „{tool}“ ist auf dem Server nicht installiert.',
   'worker.archive.toolNotFound': 'Das Tool „{tool}“ wurde nicht gefunden.',
   'worker.archive.toolMissing': 'Das Tool „{tool}“ ist nicht installiert.',
-  'worker.archive.toolsMissing': 'Weder „{tool}“ noch „{alt}“ ist installiert.'
+  'worker.archive.toolsMissing': 'Weder „{tool}“ noch „{alt}“ ist installiert.',
+  'worker.archive.outputIsInput': 'Das Archiv „{name}“ würde eines der Elemente ersetzen, die du komprimierst. Wähle einen anderen Namen.',
+  'worker.archive.targetExists': '„{name}“ existiert bereits und wurde nicht verändert.',
+  'worker.archive.targetIsFolder': '„{name}“ ist ein Ordner und kann nicht ersetzt werden.',
+  'worker.archive.invalidFolderName': 'Ungültiger Ordnername: „{name}“',
+  'worker.archive.commandFailed': 'Der Archivbefehl ist fehlgeschlagen.'
 } satisfies Record<keyof typeof en, string>

@@ -103,8 +103,14 @@ function createMemoryTransport(
     async compress() {
       return ''
     },
+    async checkCompress() {
+      throw new Error('not used by these tests')
+    },
     async extract() {
       return ''
+    },
+    async checkExtract() {
+      throw new Error('not used by these tests')
     },
     async searchRecursive() {
       return { results: [], truncated: false }

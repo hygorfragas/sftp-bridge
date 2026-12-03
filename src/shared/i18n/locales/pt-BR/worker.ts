@@ -103,5 +103,10 @@ export default {
   'worker.archive.toolMissingOnServer': "Ferramenta '{tool}' não instalada no servidor.",
   'worker.archive.toolNotFound': "Ferramenta '{tool}' não encontrada.",
   'worker.archive.toolMissing': "Ferramenta '{tool}' não instalada.",
-  'worker.archive.toolsMissing': "Ferramenta '{tool}' ou '{alt}' não instalada."
+  'worker.archive.toolsMissing': "Ferramenta '{tool}' ou '{alt}' não instalada.",
+  'worker.archive.outputIsInput': 'O arquivo compactado "{name}" substituiria um dos itens que você está compactando. Escolha outro nome.',
+  'worker.archive.targetExists': '"{name}" já existe e não foi alterado.',
+  'worker.archive.targetIsFolder': '"{name}" é uma pasta e não pode ser substituída.',
+  'worker.archive.invalidFolderName': 'Nome de pasta inválido: "{name}"',
+  'worker.archive.commandFailed': 'O comando de compactação/descompactação falhou.'
 } satisfies Record<keyof typeof en, string>

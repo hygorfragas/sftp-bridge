@@ -16,15 +16,39 @@ import {
 import { t } from '../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
+  CompressCheckResult,
   EditorFilePayload,
+  ExtractCheckResult,
+  ExtractMode,
   FileEntry,
   ImagePreviewPayload,
   SearchResultEntry
 } from '../shared/types.ts'
-import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
+import {
+  buildCompressCommand,
+  buildExtractCheckCommand,
+  buildExtractCommand,
+  parseExtractCheckOutput,
+  resolveArchiveName,
+  suggestFreeArchiveName
+} from './archive-commands.ts'
 import type { TailHandle } from './transport-types.ts'
 
 const execFileAsync = promisify(execFile)
+
+/**
+ * Runs an archive shell script locally. On failure the error carries the script's stderr (like the
+ * remote transports do), not Node's "Command failed: <whole script>" text.
+ */
+async function runLocalShell(command: string, maxBuffer = 1024 * 1024): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync('/bin/sh', ['-c', command], { timeout: 120_000, maxBuffer })
+    return stdout
+  } catch (err) {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim()
+    throw new Error(stderr || t('worker.archive.commandFailed'))
+  }
+}
 
 export function getLocalHome(): string {
   return homedir()
@@ -181,21 +205,58 @@ export async function compressLocal(
   cwd: string,
   names: string[],
   archiveName: string,
-  format: ArchiveFormat
+  format: ArchiveFormat,
+  replace = false
 ): Promise<string> {
-  const plan = buildCompressCommand(resolve(cwd), names, archiveName, format)
-  await execFileAsync('/bin/sh', ['-c', plan.command], { timeout: 120_000 })
+  const plan = buildCompressCommand(resolve(cwd), names, archiveName, format, { replace })
+  await runLocalShell(plan.command)
   return plan.outputPath
+}
+
+async function localPathExists(p: string): Promise<boolean> {
+  try {
+    await lstat(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Reports whether the archive that `compressLocal` would write already exists. */
+export async function checkCompressLocal(
+  cwd: string,
+  names: string[],
+  archiveName: string,
+  format: ArchiveFormat
+): Promise<CompressCheckResult> {
+  const dir = resolve(cwd)
+  const { finalName, outputPath } = resolveArchiveName(dir, names, archiveName, format)
+  const exists = await localPathExists(outputPath)
+  const suggestedName = exists
+    ? await suggestFreeArchiveName(finalName, (name) => localPathExists(join(dir, name)))
+    : null
+  return { archivePath: outputPath, archiveName: finalName, exists, suggestedName }
 }
 
 export async function extractLocal(
   archivePath: string,
   destinationDir: string,
-  createSubfolder = false
+  createSubfolder = false,
+  options: { mode?: ExtractMode; subfolderName?: string } = {}
 ): Promise<string> {
-  const plan = buildExtractCommand(resolve(archivePath), resolve(destinationDir), createSubfolder)
-  await execFileAsync('/bin/sh', ['-c', plan.command], { timeout: 120_000 })
+  const plan = buildExtractCommand(resolve(archivePath), resolve(destinationDir), createSubfolder, options)
+  await runLocalShell(plan.command)
   return plan.destinationDir
+}
+
+/** Lists the archive and reports which entries already exist in the extraction target. */
+export async function checkExtractLocal(
+  archivePath: string,
+  destinationDir: string,
+  createSubfolder = false
+): Promise<ExtractCheckResult> {
+  const plan = buildExtractCheckCommand(resolve(archivePath), resolve(destinationDir), createSubfolder)
+  return parseExtractCheckOutput(await runLocalShell(plan.command, 8 * 1024 * 1024), plan)
 }
 
 export async function readLocalBytes(filePath: string, maxBytes: number): Promise<Buffer> {

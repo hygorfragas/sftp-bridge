@@ -103,5 +103,10 @@ export default {
   'worker.archive.toolMissingOnServer': "La herramienta '{tool}' no está instalada en el servidor.",
   'worker.archive.toolNotFound': "No se encontró la herramienta '{tool}'.",
   'worker.archive.toolMissing': "La herramienta '{tool}' no está instalada.",
-  'worker.archive.toolsMissing': "No está instalada ni '{tool}' ni '{alt}'."
+  'worker.archive.toolsMissing': "No está instalada ni '{tool}' ni '{alt}'.",
+  'worker.archive.outputIsInput': 'El archivo comprimido "{name}" reemplazaría uno de los elementos que estás comprimiendo. Elige otro nombre.',
+  'worker.archive.targetExists': '"{name}" ya existe y no se ha modificado.',
+  'worker.archive.targetIsFolder': '"{name}" es una carpeta y no se puede reemplazar.',
+  'worker.archive.invalidFolderName': 'Nombre de carpeta no válido: "{name}"',
+  'worker.archive.commandFailed': 'El comando de compresión/descompresión ha fallado.'
 } satisfies Record<keyof typeof en, string>

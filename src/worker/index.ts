@@ -29,6 +29,8 @@ import {
   type StoredHostBinding
 } from './host-discovery.ts'
 import {
+  checkCompressLocal,
+  checkExtractLocal,
   chmodLocal,
   compressLocal,
   createFileLocal,
@@ -1013,24 +1015,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true as const }
   })
 
-  handle('fs.compress', async ({ side, cwd, names, archiveName, format, hostId }) => {
+  handle('fs.compress', async ({ side, cwd, names, archiveName, format, replace, hostId }) => {
     if (side === 'local') {
-      const archivePath = await compressLocal(cwd, names, archiveName, format)
+      const archivePath = await compressLocal(cwd, names, archiveName, format, Boolean(replace))
       return { archivePath }
     }
     const transport = await resolveActiveTransport(hostId)
-    const archivePath = await transport.compress(cwd, names, archiveName, format)
+    const archivePath = await transport.compress(cwd, names, archiveName, format, Boolean(replace))
     return { archivePath }
   })
 
-  handle('fs.extract', async ({ side, archivePath, destinationDir, createSubfolder, hostId }) => {
+  handle('fs.compressCheck', async ({ side, cwd, names, archiveName, format, hostId }) => {
     if (side === 'local') {
-      const extractedTo = await extractLocal(archivePath, destinationDir, createSubfolder)
+      return checkCompressLocal(cwd, names, archiveName, format)
+    }
+    const transport = await resolveActiveTransport(hostId)
+    return transport.checkCompress(cwd, names, archiveName, format)
+  })
+
+  handle('fs.extract', async ({ side, archivePath, destinationDir, createSubfolder, subfolderName, mode, hostId }) => {
+    const options = { mode: mode === 'overwrite' ? ('overwrite' as const) : ('keep' as const), subfolderName }
+    if (side === 'local') {
+      const extractedTo = await extractLocal(archivePath, destinationDir, createSubfolder, options)
       return { extractedTo }
     }
     const transport = await resolveActiveTransport(hostId)
-    const extractedTo = await transport.extract(archivePath, destinationDir, createSubfolder)
+    const extractedTo = await transport.extract(archivePath, destinationDir, createSubfolder, options)
     return { extractedTo }
+  })
+
+  handle('fs.extractCheck', async ({ side, archivePath, destinationDir, createSubfolder, hostId }) => {
+    if (side === 'local') {
+      return checkExtractLocal(archivePath, destinationDir, createSubfolder)
+    }
+    const transport = await resolveActiveTransport(hostId)
+    return transport.checkExtract(archivePath, destinationDir, createSubfolder)
   })
 
   handle('editor.read', async ({ side, path, hostId, forceText }) => {
