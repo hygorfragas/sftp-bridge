@@ -1,6 +1,7 @@
 import { mkdir, open as openLocalFile, readdir, rename, stat, unlink } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { posixDirname, posixJoin } from '../shared/file-utils.ts'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import { isSafeEntryName, posixDirname, posixJoin } from '../shared/file-utils.ts'
+import { t } from '../shared/i18n/index.ts'
 import type {
   Side,
   TransferDirection,
@@ -8,6 +9,8 @@ import type {
   TransferPriority,
   TransferSnapshot
 } from '../shared/types.ts'
+import { backupLocalBeforeOverwrite } from './local-fs.ts'
+import { backupRemoteBeforeOverwrite } from './no-overwrite.ts'
 import { type RemoteTransport, SFTP_OPEN_FLAGS } from './transport-types.ts'
 
 export interface EnqueueTransferItemInput {
@@ -31,10 +34,16 @@ interface FileTask {
 
 interface InternalTransfer {
   item: TransferItem
+  /** Folder the user chose as destination; nothing of this transfer may be written outside it. */
+  targetRoot: string
   backupBeforeOverwrite: boolean
   files: FileTask[] | null
   abortReason: 'pause' | 'cancel' | null
   speedWindow: Array<{ at: number; bytes: number }>
+  /** True from the moment a run starts until it has fully exited (handles closed, cleanup done). */
+  runActive: boolean
+  /** Part-file cleanup started outside a run; a new run waits until it has finished. */
+  pendingCleanup: Promise<void> | null
 }
 
 export interface TransferRunnerHooks {
@@ -57,6 +66,34 @@ const PIPELINE_CONCURRENCY = 24
 const PART_SUFFIX = '.orca-sftp.part'
 
 type LocalFileHandle = Awaited<ReturnType<typeof openLocalFile>>
+
+/**
+ * True when `candidate` lies strictly inside `root`. Local paths are compared after resolving
+ * them; remote paths lexically after POSIX normalization, since remote roots may be relative.
+ */
+function isInsideRoot(side: Side, root: string, candidate: string): boolean {
+  if (side === 'local') {
+    const rel = relative(resolve(root), resolve(candidate))
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+  }
+  // posixJoin treats an empty directory as `/`, so the root must too.
+  const r = root ? posix.normalize(root).replace(/\/+$/, '') : ''
+  const c = posix.normalize(candidate)
+  if (r === '.') return c !== '.' && c !== '..' && !c.startsWith('../') && !c.startsWith('/')
+  return c.length > r.length + 1 && c.startsWith(`${r}/`)
+}
+
+/**
+ * Joins an untrusted entry name (from an SFTP listing or the panel) below `parentDir` and refuses
+ * it unless the name is a single path segment and the result stays inside `root`.
+ */
+function joinTargetChild(side: Side, root: string, parentDir: string, name: string): string {
+  const candidate = side === 'remote' ? posixJoin(parentDir, name) : join(parentDir, name)
+  if (!isSafeEntryName(name) || !isInsideRoot(side, root, candidate)) {
+    throw new Error(t('worker.error.unsafeTargetName', { name }))
+  }
+  return candidate
+}
 
 async function readLocalRange(fd: LocalFileHandle, buf: Buffer, len: number, position: number): Promise<number> {
   let filled = 0
@@ -160,9 +197,9 @@ export class TransferManager {
     const targetHostId =
       targetSide === 'remote' ? params.targetHostId || params.hostId : undefined
     const sourceHostName =
-      sourceSide === 'remote' ? params.sourceHostName || params.hostName : 'Local'
+      sourceSide === 'remote' ? params.sourceHostName || params.hostName : t('worker.side.local')
     const targetHostName =
-      targetSide === 'remote' ? params.targetHostName || params.hostName : 'Local'
+      targetSide === 'remote' ? params.targetHostName || params.hostName : t('worker.side.local')
 
     for (const input of params.items) {
       const id = `tx-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`
@@ -205,10 +242,13 @@ export class TransferManager {
 
       this.transfers.set(id, {
         item,
+        targetRoot: input.targetDir,
         backupBeforeOverwrite: Boolean(input.backupBeforeOverwrite),
         files: null,
         abortReason: null,
-        speedWindow: []
+        speedWindow: [],
+        runActive: false,
+        pendingCleanup: null
       })
     }
 
@@ -238,7 +278,8 @@ export class TransferManager {
     const entry = this.transfers.get(transferId)
     if (!entry) return this.getSnapshot()
     if (entry.item.status === 'paused' || entry.item.status === 'error' || entry.item.status === 'cancelled') {
-      entry.abortReason = null
+      // Keep abortReason: a paused or cancelled run may still be draining its in-flight packets and
+      // must stop. pump() starts the next run only after that one has exited, and clears it then.
       entry.speedWindow = []
       entry.item.status = 'queued'
       entry.item.error = undefined
@@ -262,7 +303,8 @@ export class TransferManager {
       entry.abortReason = 'cancel'
       entry.item.status = 'cancelled'
       entry.item.updatedAt = Date.now()
-      void this.cleanupPartFiles(entry)
+      // A run that is still draining after a pause removes the part files itself when it exits.
+      if (!entry.runActive) this.startCleanup(entry)
     }
     this.scheduleEmit(true)
     return this.getSnapshot()
@@ -271,10 +313,11 @@ export class TransferManager {
   remove(transferId: string): TransferSnapshot {
     const entry = this.transfers.get(transferId)
     if (!entry) return this.getSnapshot()
-    if (entry.item.status === 'running') {
+    if (entry.runActive) {
       entry.abortReason = 'cancel'
+    } else {
+      this.startCleanup(entry)
     }
-    void this.cleanupPartFiles(entry)
     this.transfers.delete(transferId)
     this.scheduleEmit(true)
     return this.getSnapshot()
@@ -379,6 +422,7 @@ export class TransferManager {
       const next = this.pickNextQueued()
       if (!next) break
       this.activeIds.add(next.item.id)
+      next.runActive = true
       next.abortReason = null
       next.speedWindow = []
       next.item.status = 'running'
@@ -390,7 +434,11 @@ export class TransferManager {
   }
 
   private pickNextQueued(): InternalTransfer | undefined {
-    const candidates = [...this.transfers.values()].filter((t) => t.item.status === 'queued')
+    // Never start a transfer whose previous run or part-file cleanup has not finished yet: two runs
+    // on the same part file corrupt it, and a late cleanup would delete the new run's part file.
+    const candidates = [...this.transfers.values()].filter(
+      (t) => t.item.status === 'queued' && !t.runActive && !t.pendingCleanup
+    )
     if (!candidates.length) return undefined
     candidates.sort((a, b) => {
       const pDiff = PRIORITY_RANK[a.item.priority] - PRIORITY_RANK[b.item.priority]
@@ -411,11 +459,12 @@ export class TransferManager {
           : null
 
       if (!entry.files) {
-        entry.files = await this.expandFileTasks(entry.item, sourceTransport)
+        entry.files = await this.expandFileTasks(entry.item, sourceTransport, entry.targetRoot)
         entry.item.filesTotal = entry.files.length
         entry.item.totalBytes = entry.files.reduce((acc, f) => acc + f.size, 0)
-        this.scheduleEmit(false)
       }
+      this.syncProgressFromFiles(entry)
+      this.scheduleEmit(false)
 
       if (entry.files.length === 0 && entry.item.isDirectory) {
         if (entry.item.targetSide === 'remote' && targetTransport) {
@@ -443,18 +492,15 @@ export class TransferManager {
         this.scheduleEmit(false)
       }
 
+      // pause()/cancel() already show their status; a resume in the meantime set it to 'queued',
+      // which must stay so the transfer restarts once this run has exited.
       if (entry.abortReason === 'pause') {
-        entry.item.status = 'paused'
-        if (entry.files) {
-          entry.item.bytesTransferred = Math.min(
-            entry.item.totalBytes,
-            entry.files.reduce((sum, f) => sum + (f.completed ? f.size : f.bytesDone), 0)
-          )
-        }
+        if (entry.item.status === 'running') entry.item.status = 'paused'
+        this.syncProgressFromFiles(entry)
         entry.item.speedBps = 0
         entry.item.etaSeconds = null
       } else if (entry.abortReason === 'cancel') {
-        entry.item.status = 'cancelled'
+        if (entry.item.status === 'running') entry.item.status = 'cancelled'
         entry.item.speedBps = 0
         entry.item.etaSeconds = null
         await this.cleanupPartFiles(entry)
@@ -469,9 +515,10 @@ export class TransferManager {
       entry.item.updatedAt = Date.now()
     } catch (err) {
       if (entry.abortReason === 'pause') {
-        entry.item.status = 'paused'
+        if (entry.item.status === 'running') entry.item.status = 'paused'
+        this.syncProgressFromFiles(entry)
       } else if (entry.abortReason === 'cancel') {
-        entry.item.status = 'cancelled'
+        if (entry.item.status === 'running') entry.item.status = 'cancelled'
         await this.cleanupPartFiles(entry)
       } else {
         entry.item.status = 'error'
@@ -482,6 +529,7 @@ export class TransferManager {
       entry.item.etaSeconds = null
       entry.item.updatedAt = Date.now()
     } finally {
+      entry.runActive = false
       this.activeIds.delete(entry.item.id)
       this.pump()
       this.scheduleEmit(true)
@@ -500,14 +548,20 @@ export class TransferManager {
 
   private async expandFileTasks(
     item: TransferItem,
-    sourceTransport: RemoteTransport | null
+    sourceTransport: RemoteTransport | null,
+    targetRoot: string
   ): Promise<FileTask[]> {
+    // The item name comes from the panel (a listing or the rename dialog): it must be one path
+    // segment that lands inside the chosen target folder before anything is created there.
+    joinTargetChild(item.targetSide, targetRoot, targetRoot, item.name)
+
     if (!item.isDirectory) {
       let size = item.totalBytes
       if (item.sourceSide === 'local') {
         const st = await stat(item.sourcePath)
         size = st.size
-      } else if (!size && sourceTransport) {
+      } else if (sourceTransport) {
+        // The size the panel passed comes from a directory listing that may be stale.
         const st = await sourceTransport.stat(item.sourcePath)
         size = st.size
       }
@@ -529,7 +583,7 @@ export class TransferManager {
         const entries = await readdir(localDir, { withFileTypes: true })
         for (const e of entries) {
           const src = join(localDir, e.name)
-          const dst = item.targetSide === 'remote' ? posixJoin(targetDir, e.name) : join(targetDir, e.name)
+          const dst = joinTargetChild(item.targetSide, item.targetPath, targetDir, e.name)
           if (e.isDirectory()) {
             await walkLocal(src, dst)
           } else if (e.isFile()) {
@@ -550,7 +604,8 @@ export class TransferManager {
       const walkRemote = async (remoteDir: string, targetDir: string) => {
         const { entries } = await sourceTransport.listDir(remoteDir)
         for (const e of entries) {
-          const dst = item.targetSide === 'remote' ? posixJoin(targetDir, e.name) : join(targetDir, e.name)
+          // e.name is the server's readdir filename: never trust it to stay inside the target.
+          const dst = joinTargetChild(item.targetSide, item.targetPath, targetDir, e.name)
           if (e.isDirectory && !e.isSymlink) {
             await walkRemote(e.path, dst)
           } else if (!e.isDirectory) {
@@ -571,8 +626,12 @@ export class TransferManager {
   }
 
   /**
-   * Executes chunked pipelined transfer over `[task.bytesDone, task.size)` with multiple SFTP
-   * packets in flight concurrently while maintaining exact contiguous checkpointing on pause.
+   * Executes chunked pipelined transfer from `task.bytesDone` with multiple SFTP packets in flight
+   * concurrently while maintaining exact contiguous checkpointing on pause.
+   *
+   * `task.size` is only the plan for the parallel phase: the copy ends at the source's EOF. One probe
+   * past the expected end runs alongside the last chunks; if the source has grown, reading continues
+   * until a read comes back short, and `task.size` is updated to the real length.
    */
   private async runPipelinedChunks(
     entry: InternalTransfer,
@@ -580,50 +639,90 @@ export class TransferManager {
     transferChunk: (buf: Buffer, offset: number, len: number) => Promise<number>
   ): Promise<void> {
     const startOffset = task.bytesDone
-    const remaining = task.size - startOffset
-    if (remaining <= 0) return
+    const plannedEnd = Math.max(startOffset, task.size)
+    const large = task.size > SMALL_FILE_THRESHOLD
+    const chunkSize = large ? LARGE_FILE_CHUNK_SIZE : SMALL_FILE_CHUNK_SIZE
+    const concurrency = large ? PIPELINE_CONCURRENCY : SMALL_FILE_CONCURRENCY
+    const plannedChunks = Math.ceil((plannedEnd - startOffset) / chunkSize)
+    const workerCount = Math.min(concurrency, plannedChunks)
 
-    const chunkSize = task.size > SMALL_FILE_THRESHOLD ? LARGE_FILE_CHUNK_SIZE : SMALL_FILE_CHUNK_SIZE
-    const concurrency = task.size > SMALL_FILE_THRESHOLD ? PIPELINE_CONCURRENCY : SMALL_FILE_CONCURRENCY
-    const numChunks = Math.ceil(remaining / chunkSize)
-    const workerCount = Math.min(concurrency, numChunks)
+    // Chunks below `plannedChunks` cover [startOffset, plannedEnd); later ones probe past it.
+    const chunkAt = (idx: number): { offset: number; len: number } => {
+      if (idx < plannedChunks) {
+        const offset = startOffset + idx * chunkSize
+        return { offset, len: Math.min(chunkSize, plannedEnd - offset) }
+      }
+      return { offset: plannedEnd + (idx - plannedChunks) * chunkSize, len: chunkSize }
+    }
 
     let nextChunkIdx = 0
     let contiguousIdx = 0
-    const completedChunks = new Set<number>()
+    let contiguousEnd = startOffset
+    const chunkEnds = new Map<number, number>()
+    let eofAt = Number.POSITIVE_INFINITY
+    let probeInFlight = false
     let firstError: unknown = null
+    const workers: Array<Promise<void>> = []
+    let probeStarted = false
 
     const runWorker = async () => {
       const slotBuf = Buffer.allocUnsafe(chunkSize)
       while (!entry.abortReason && !firstError) {
-        const idx = nextChunkIdx++
-        if (idx >= numChunks) break
-
-        const offset = startOffset + idx * chunkSize
-        const len = Math.min(chunkSize, task.size - offset)
+        const idx = nextChunkIdx
+        const { offset, len } = chunkAt(idx)
+        if (offset >= eofAt) break
+        const isProbe = idx >= plannedChunks
+        // Past the expected end, probe one chunk at a time: the source has usually not grown.
+        if (isProbe && probeInFlight) break
+        nextChunkIdx++
+        if (isProbe) probeInFlight = true
+        // Send the probe together with the last planned chunk, so it costs no extra round trip.
+        if (idx === plannedChunks - 1) startProbe()
         try {
           const moved = await transferChunk(slotBuf, offset, len)
           if (entry.abortReason) break
-          if (moved <= 0) break
+          // transferChunk only returns short when it hit the source's EOF.
+          if (moved < len) eofAt = Math.min(eofAt, offset + moved)
 
-          completedChunks.add(idx)
-          while (completedChunks.has(contiguousIdx)) {
-            completedChunks.delete(contiguousIdx)
+          chunkEnds.set(idx, offset + moved)
+          while (chunkEnds.has(contiguousIdx)) {
+            contiguousEnd = chunkEnds.get(contiguousIdx) as number
+            chunkEnds.delete(contiguousIdx)
             contiguousIdx++
           }
-          task.bytesDone = Math.min(task.size, startOffset + contiguousIdx * chunkSize)
-          this.recordProgress(entry, moved)
+          task.bytesDone = Math.min(contiguousEnd, eofAt)
+          if (moved > 0) this.recordProgress(entry, moved)
         } catch (err) {
           if (!firstError) firstError = err
           break
+        } finally {
+          if (isProbe) probeInFlight = false
         }
       }
     }
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
-    if (firstError && !entry.abortReason) {
-      throw firstError
+    // The probe runs as one extra worker, so it never waits for a free slot.
+    const startProbe = () => {
+      if (probeStarted) return
+      probeStarted = true
+      workers.push(runWorker())
     }
+
+    for (let i = 0; i < workerCount; i++) workers.push(runWorker())
+    if (plannedChunks === 0) startProbe()
+    for (let waited = 0; waited < workers.length; ) {
+      const batch = workers.slice(waited)
+      waited = workers.length
+      await Promise.all(batch)
+    }
+    if (entry.abortReason) return
+    if (firstError) throw firstError
+
+    if (Number.isFinite(eofAt) && eofAt !== task.size) {
+      entry.item.totalBytes = Math.max(0, entry.item.totalBytes + eofAt - task.size)
+      task.size = eofAt
+    }
+    task.bytesDone = task.size
   }
 
   private async uploadSingleFile(
@@ -632,6 +731,7 @@ export class TransferManager {
     transport: RemoteTransport
   ): Promise<void> {
     await transport.mkdirRecursive(posixDirname(task.targetPath))
+    await this.ensureResumePoint(entry, task, transport)
     const localFd = await openLocalFile(task.sourcePath, 'r')
     const remoteFlags =
       task.bytesDone > 0 ? SFTP_OPEN_FLAGS.WRITE_CREATE_RESUME : SFTP_OPEN_FLAGS.WRITE_CREATE_TRUNC
@@ -653,40 +753,16 @@ export class TransferManager {
       if (entry.backupBeforeOverwrite) {
         await this.backupExistingRemote(task.targetPath, transport)
       }
-      await transport.renameExact(task.tempTargetPath, task.targetPath)
+      await transport.renameOverwrite(task.tempTargetPath, task.targetPath)
     }
   }
 
   private async backupExistingRemote(targetPath: string, transport: RemoteTransport): Promise<void> {
-    try {
-      await transport.stat(targetPath)
-    } catch {
-      return
-    }
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-    const bakPath = `${targetPath}.bak`
-    try {
-      await transport.stat(bakPath)
-      await transport.renameExact(targetPath, `${targetPath}.${stamp}.bak`)
-    } catch {
-      await transport.renameExact(targetPath, bakPath)
-    }
+    await backupRemoteBeforeOverwrite(transport, targetPath)
   }
 
   private async backupExistingLocal(targetPath: string): Promise<void> {
-    try {
-      await stat(targetPath)
-    } catch {
-      return
-    }
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-    const bakPath = `${targetPath}.bak`
-    try {
-      await stat(bakPath)
-      await rename(targetPath, `${targetPath}.${stamp}.bak`)
-    } catch {
-      await rename(targetPath, bakPath)
-    }
+    await backupLocalBeforeOverwrite(targetPath)
   }
 
   private async downloadSingleFile(
@@ -695,6 +771,7 @@ export class TransferManager {
     transport: RemoteTransport
   ): Promise<void> {
     await mkdir(dirname(task.targetPath), { recursive: true })
+    await this.ensureResumePoint(entry, task, null)
     const remoteHandle = await transport.openHandle(task.sourcePath, SFTP_OPEN_FLAGS.READ)
     const localFlags = task.bytesDone > 0 ? 'r+' : 'w'
     const localFd = await openLocalFile(task.tempTargetPath, localFlags)
@@ -738,6 +815,7 @@ export class TransferManager {
     targetTransport: RemoteTransport
   ): Promise<void> {
     await targetTransport.mkdirRecursive(posixDirname(task.targetPath))
+    await this.ensureResumePoint(entry, task, targetTransport)
     const srcHandle = await sourceTransport.openHandle(task.sourcePath, SFTP_OPEN_FLAGS.READ)
     const dstFlags =
       task.bytesDone > 0 ? SFTP_OPEN_FLAGS.WRITE_CREATE_RESUME : SFTP_OPEN_FLAGS.WRITE_CREATE_TRUNC
@@ -770,8 +848,50 @@ export class TransferManager {
       if (entry.backupBeforeOverwrite) {
         await this.backupExistingRemote(task.targetPath, targetTransport)
       }
-      await targetTransport.renameExact(task.tempTargetPath, task.targetPath)
+      await targetTransport.renameOverwrite(task.tempTargetPath, task.targetPath)
     }
+  }
+
+  /**
+   * A resumed file is reopened without truncation and written from `task.bytesDone`. If the part file
+   * is gone or shorter than that (removed outside the plugin), start the file over instead of leaving
+   * a zero-filled hole in front of the resumed bytes.
+   */
+  private async ensureResumePoint(
+    entry: InternalTransfer,
+    task: FileTask,
+    targetTransport: RemoteTransport | null
+  ): Promise<void> {
+    if (task.bytesDone <= 0) return
+    let partSize = -1
+    try {
+      partSize = targetTransport
+        ? (await targetTransport.stat(task.tempTargetPath)).size
+        : (await stat(task.tempTargetPath)).size
+    } catch (err) {
+      // A dead session says nothing about the part file; keep the resume point for the next try.
+      if (targetTransport && !targetTransport.isAlive) throw err
+    }
+    if (partSize < task.bytesDone) {
+      task.bytesDone = 0
+      this.syncProgressFromFiles(entry)
+    }
+  }
+
+  private syncProgressFromFiles(entry: InternalTransfer): void {
+    if (!entry.files) return
+    entry.item.bytesTransferred = Math.min(
+      entry.item.totalBytes,
+      entry.files.reduce((sum, f) => sum + (f.completed ? f.size : f.bytesDone), 0)
+    )
+  }
+
+  private startCleanup(entry: InternalTransfer): void {
+    const cleanup: Promise<void> = this.cleanupPartFiles(entry).finally(() => {
+      if (entry.pendingCleanup === cleanup) entry.pendingCleanup = null
+      this.pump()
+    })
+    entry.pendingCleanup = cleanup
   }
 
   private recordProgress(entry: InternalTransfer, deltaBytes: number): void {
@@ -800,6 +920,8 @@ export class TransferManager {
     let targetTransport: RemoteTransport | null = null
     for (const f of entry.files) {
       if (f.completed) continue
+      // The part file is deleted below, so a restart must not resume into it.
+      f.bytesDone = 0
       if (entry.item.targetSide === 'local') {
         await unlink(f.tempTargetPath).catch(() => undefined)
       } else {
@@ -812,6 +934,7 @@ export class TransferManager {
         }
       }
     }
+    this.syncProgressFromFiles(entry)
   }
 
   private scheduleEmit(immediate: boolean): void {

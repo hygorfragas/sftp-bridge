@@ -155,6 +155,40 @@ export type ArchiveType =
   | '7z'
   | 'rar'
 
+/** What extraction does with files that already exist in the target folder. */
+export type ExtractMode = 'overwrite' | 'keep'
+
+/** Result of checking which archive entries already exist in the extraction target. */
+export interface ExtractCheckResult {
+  archiveType: ArchiveType
+  /** Folder the archive would be extracted into. */
+  targetDir: string
+  /** False when the archive's contents could not be listed; conflicts are then unknown. */
+  checked: boolean
+  uncheckedReason?: 'toolMissing' | 'listFailed'
+  /** Number of archive entries that were checked. */
+  entriesChecked: number
+  /** Entry paths (relative to `targetDir`) that already exist as files; capped. */
+  conflicts: string[]
+  /** Total number of conflicts found among the checked entries (may exceed `conflicts.length`). */
+  conflictCount: number
+  /** The archive has more entries than were checked. */
+  truncated: boolean
+  /** Entries with `..` components, which were not checked. */
+  unsafeCount: number
+  /** A folder name that does not exist yet next to the target, for "extract into a new folder". */
+  suggestedSubfolder: string | null
+}
+
+/** Result of checking whether a compression target already exists. */
+export interface CompressCheckResult {
+  archivePath: string
+  archiveName: string
+  exists: boolean
+  /** A file name that does not exist yet in the same folder. */
+  suggestedName: string | null
+}
+
 export type TransferDirection = 'upload' | 'download' | 'remote-to-remote'
 
 export type TransferStatus =
@@ -255,8 +289,14 @@ export interface EditorFilePayload {
   size: number
   mtimeMs: number
   encoding: 'utf-8'
+  /** The file's line ending, restored on save; `content` itself always uses LF, as the editor's
+   *  textarea does. Absent (a file the panel just created) means LF. */
+  lineEnding?: LineEnding
+  /** Set when the file is not valid UTF-8: the editor shows it but must not save it. */
   readonly?: boolean
 }
+
+export type LineEnding = 'lf' | 'crlf' | 'cr'
 
 export interface WorkspaceHint {
   localPath: string | null

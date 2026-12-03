@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import {
   detectArchiveType,
   posixBasename,
@@ -6,7 +7,8 @@ import {
   shellQuotePosix,
   stripArchiveExtension
 } from '../shared/file-utils.ts'
-import type { ArchiveFormat, ArchiveType } from '../shared/types.ts'
+import { t } from '../shared/i18n/index.ts'
+import type { ArchiveFormat, ArchiveType, ExtractCheckResult, ExtractMode } from '../shared/types.ts'
 
 export interface ArchiveCommandPlan {
   command: string
@@ -20,27 +22,68 @@ export interface ExtractCommandPlan {
   archiveType: ArchiveType
 }
 
+export interface ExtractCheckPlan {
+  command: string
+  nonce: string
+  archiveType: ArchiveType
+  targetDir: string
+}
+
+/** Archive entries the conflict check looks at before it reports "and more". */
+export const EXTRACT_CHECK_MAX_ENTRIES = 100_000
+/** Conflicting paths returned by name (the total is still counted). */
+export const EXTRACT_CHECK_MAX_LISTED = 200
+const MAX_NAME_SUGGESTIONS = 999
+
 /**
- * Builds a POSIX shell command to compress one or more relative names inside `cwd`.
- * Every path argument is strictly single-quote escaped to prevent command injection.
+ * Shell snippet that prints a (translated) message to stderr. The message is single-quote escaped
+ * and printed through `printf '%s\n'`, so quotes, `$`, backslashes or `%` in a translation are
+ * printed literally and can never end the string or inject a command.
  */
-export function buildCompressCommand(
+function stderrLine(message: string): string {
+  return `printf '%s\\n' ${shellQuotePosix(message)} >&2`
+}
+
+/** Random token for temp file names and output markers (hex only, safe inside shell code and regexes). */
+function newNonce(): string {
+  return randomBytes(8).toString('hex')
+}
+
+/** Removes the temp file on any exit, also when the command is interrupted or the session drops. */
+function cleanupTrap(varName: string): string {
+  return [
+    `trap 'rm -f -- "$${varName}"' EXIT`,
+    `trap 'exit 129' HUP`,
+    `trap 'exit 130' INT`,
+    `trap 'exit 143' TERM`
+  ].join('\n')
+}
+
+function validateSingleName(name: string): boolean {
+  return Boolean(name) && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\0')
+}
+
+/**
+ * Resolves the final archive file name (adds the extension) and validates it. Refuses a name
+ * that equals one of the items being compressed: the archive would replace its own input.
+ */
+export function resolveArchiveName(
   cwd: string,
   names: string[],
   archiveName: string,
   format: ArchiveFormat
-): ArchiveCommandPlan {
+): { finalName: string; outputPath: string } {
   if (!names.length) {
-    throw new Error('Selecione ao menos um arquivo ou pasta para compactar.')
+    throw new Error(t('worker.archive.noItems'))
   }
   for (const name of names) {
-    if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\0')) {
-      throw new Error(`Nome inválido para compactação: "${name}"`)
+    if (!validateSingleName(name)) {
+      throw new Error(t('worker.archive.invalidItemName', { name }))
     }
   }
   const cleanName = archiveName.trim().replace(/^\/+/, '')
-  if (!cleanName || cleanName.includes('/') || cleanName.includes('\0')) {
-    throw new Error('Nome do arquivo compactado inválido.')
+  if (!validateSingleName(cleanName)) {
+    throw new Error(t('worker.archive.invalidArchiveName'))
   }
 
   const finalName =
@@ -52,82 +95,386 @@ export function buildCompressCommand(
         ? cleanName
         : `${cleanName}.tar.gz`
 
-  const outputPath = posixJoin(cwd, finalName)
-  const quotedCwd = shellQuotePosix(cwd)
-  const quotedArchive = shellQuotePosix(finalName)
-  const quotedItems = names.map((n) => shellQuotePosix(n)).join(' ')
-
-  if (format === 'zip') {
-    const command = [
-      `cd ${quotedCwd}`,
-      `&& (command -v zip >/dev/null 2>&1 || { echo "Ferramenta 'zip' não instalada no servidor." >&2; exit 127; })`,
-      `&& zip -r -q ${quotedArchive} -- ${quotedItems}`
-    ].join(' ')
-    return { command, outputPath, format }
+  if (names.includes(finalName)) {
+    throw new Error(t('worker.archive.outputIsInput', { name: finalName }))
   }
+  return { finalName, outputPath: posixJoin(cwd, finalName) }
+}
 
-  const command = [
-    `cd ${quotedCwd}`,
-    `&& (command -v tar >/dev/null 2>&1 || { echo "Ferramenta 'tar' não instalada no servidor." >&2; exit 127; })`,
-    `&& tar -czf ${quotedArchive} -- ${quotedItems}`
-  ].join(' ')
-  return { command, outputPath, format }
+/** Splits "name.tar.gz" into ["name", ".tar.gz"] for archive suffixes, else at the last dot. */
+function splitArchiveName(name: string): [string, string] {
+  const lower = name.toLowerCase()
+  for (const suffix of ['.tar.gz', '.tar.bz2', '.tar.xz', '.tgz', '.zip']) {
+    if (lower.endsWith(suffix) && lower.length > suffix.length) {
+      return [name.slice(0, name.length - suffix.length), name.slice(name.length - suffix.length)]
+    }
+  }
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
+}
+
+/** Returns the first of "name-2.zip", "name-3.zip", ... for which `exists` is false. */
+export async function suggestFreeArchiveName(
+  finalName: string,
+  exists: (name: string) => Promise<boolean>
+): Promise<string | null> {
+  const [stem, ext] = splitArchiveName(finalName)
+  for (let i = 2; i <= MAX_NAME_SUGGESTIONS; i++) {
+    const candidate = `${stem}-${i}${ext}`
+    if (!(await exists(candidate))) return candidate
+  }
+  return null
 }
 
 /**
+ * Builds a POSIX shell command to compress one or more relative names inside `cwd`.
+ * Every path argument is strictly single-quote escaped to prevent command injection.
+ *
+ * The archive is written to a new hidden temp file next to the target and moved into place only
+ * when the archiver succeeded, so a failed run never leaves a partial archive under the final name
+ * and never damages an existing one. Without `replace`, an existing target is never touched; with
+ * `replace`, it is replaced by a fresh archive (zip would otherwise add to the old one).
+ */
+export function buildCompressCommand(
+  cwd: string,
+  names: string[],
+  archiveName: string,
+  format: ArchiveFormat,
+  options: { replace?: boolean; nonce?: string } = {}
+): ArchiveCommandPlan {
+  const { finalName, outputPath } = resolveArchiveName(cwd, names, archiveName, format)
+  const nonce = options.nonce || newNonce()
+  // zip appends ".zip" to an output name without it, so the temp name keeps the real extension.
+  const tempName = `.${finalName.slice(0, 100)}.${nonce}.tmp${format === 'zip' ? '.zip' : '.tar.gz'}`
+  const quotedItems = names.map((n) => shellQuotePosix(n)).join(' ')
+  const tool = format === 'zip' ? 'zip' : 'tar'
+  const archiveCmd =
+    format === 'zip'
+      ? `zip -r -q "$sftpb_tmp" -- ${quotedItems}`
+      : `tar -czf "$sftpb_tmp" -- ${quotedItems}`
+  const existsTest = `{ [ -e "$sftpb_out" ] || [ -L "$sftpb_out" ]; }`
+
+  const command = [
+    `cd ${shellQuotePosix(cwd)} || exit 1`,
+    `command -v ${tool} >/dev/null 2>&1 || { ${stderrLine(t('worker.archive.toolMissingOnServer', { tool }))}; exit 127; }`,
+    `sftpb_out=${shellQuotePosix(finalName)}`,
+    `sftpb_tmp=${shellQuotePosix(tempName)}`,
+    `if [ -d "$sftpb_out" ]; then ${stderrLine(t('worker.archive.targetIsFolder', { name: finalName }))}; exit 1; fi`,
+    options.replace
+      ? ':'
+      : `if ${existsTest}; then ${stderrLine(t('worker.archive.targetExists', { name: finalName }))}; exit 1; fi`,
+    `if [ -e "$sftpb_tmp" ] || [ -L "$sftpb_tmp" ]; then exit 1; fi`,
+    cleanupTrap('sftpb_tmp'),
+    archiveCmd + ' || exit $?',
+    // Re-check right before the move: another process may have created the target meanwhile.
+    options.replace
+      ? ':'
+      : `if ${existsTest}; then ${stderrLine(t('worker.archive.targetExists', { name: finalName }))}; exit 1; fi`,
+    `mv -f -- "$sftpb_tmp" "$sftpb_out"`
+  ].join('\n')
+  return { command, outputPath, format }
+}
+
+function resolveExtractTarget(
+  archivePath: string,
+  destinationDir: string | undefined,
+  createSubfolder: boolean,
+  subfolderName?: string
+): { filename: string; archiveType: ArchiveType; baseDir: string; targetDir: string } {
+  const filename = posixBasename(archivePath)
+  const archiveType = detectArchiveType(filename)
+  if (!archiveType) {
+    throw new Error(t('worker.archive.unsupportedExtension', { name: filename }))
+  }
+  const baseDir = destinationDir || posixDirname(archivePath)
+  let folder = stripArchiveExtension(filename)
+  if (subfolderName !== undefined) {
+    const clean = subfolderName.trim()
+    if (!validateSingleName(clean)) {
+      throw new Error(t('worker.archive.invalidFolderName', { name: subfolderName }))
+    }
+    folder = clean
+  }
+  const targetDir = createSubfolder ? posixJoin(baseDir, folder) : baseDir
+  return { filename, archiveType, baseDir, targetDir }
+}
+
+/**
+ * Python fallback for "keep existing" when unzip is missing: extracts every member except those
+ * whose target already exists as a file. The target path is computed like zipfile itself does it
+ * (empty, "." and ".." components dropped), so the check matches the file zipfile would write.
+ */
+const PY_ZIP_EXTRACT_KEEP = [
+  'import os, sys, zipfile',
+  'z = zipfile.ZipFile(sys.argv[1])',
+  'for m in z.infolist():',
+  "    a = os.sep.join(x for x in m.filename.split('/') if x not in ('', '.', '..'))",
+  '    p = os.path.join(sys.argv[2], a)',
+  '    if a and os.path.lexists(p) and not os.path.isdir(p):',
+  '        continue',
+  '    z.extract(m, sys.argv[2])'
+].join('\n')
+
+const PY_ZIP_LIST = ['import sys, zipfile', 'for n in zipfile.ZipFile(sys.argv[1]).namelist():', '    print(n)'].join(
+  '\n'
+)
+
+/**
  * Builds a POSIX shell command to extract an archive into `destinationDir` (or a new subfolder).
+ *
+ * `mode` decides what happens to files that already exist in the target: 'keep' (default) leaves
+ * them untouched and extracts the rest, 'overwrite' replaces them. A single `.gz` file is
+ * decompressed into a temp file and moved into place only on success, so a failing gzip never
+ * truncates an existing file.
  */
 export function buildExtractCommand(
   archivePath: string,
   destinationDir?: string,
-  createSubfolder = false
+  createSubfolder = false,
+  options: { mode?: ExtractMode; subfolderName?: string; nonce?: string } = {}
 ): ExtractCommandPlan {
-  const filename = posixBasename(archivePath)
-  const archiveType = detectArchiveType(filename)
-  if (!archiveType) {
-    throw new Error(`Extensão não suportada para descompactação: "${filename}"`)
-  }
-
-  const baseDest = destinationDir || posixDirname(archivePath)
-  const targetDir = createSubfolder
-    ? posixJoin(baseDest, stripArchiveExtension(filename))
-    : baseDest
+  const { filename, archiveType, targetDir } = resolveExtractTarget(
+    archivePath,
+    destinationDir,
+    createSubfolder,
+    options.subfolderName
+  )
+  const keep = (options.mode ?? 'keep') === 'keep'
 
   const quotedArchive = shellQuotePosix(archivePath)
   const quotedTarget = shellQuotePosix(targetDir)
+  const sevenZipFlags = keep ? '-aos -y' : '-y'
+
+  const nonce = options.nonce || newNonce()
+
+  const tarExtract = (flags: string): string => {
+    const plain = `tar ${flags} ${quotedArchive} -C ${quotedTarget}`
+    if (!keep) return plain
+    const keptNote = stderrLine(t('worker.archive.keptWithErrors'))
+    const listFile = posixJoin(targetDir, `.${stripArchiveExtension(filename).slice(0, 100)}.${nonce}.list`)
+    return [
+      // GNU tar: -k reports every existing file as an error; --skip-old-files skips silently.
+      `if tar --version 2>/dev/null | grep 'GNU tar' >/dev/null 2>&1; then`,
+      `  tar --skip-old-files ${flags} ${quotedArchive} -C ${quotedTarget}`,
+      `elif { tar --version; tar --help; } 2>&1 | grep -i busybox >/dev/null 2>&1; then`,
+      // busybox tar: -k keeps existing files but exits with "File exists", and -X/--exclude are
+      // optional build features. So extract only the entries that do not exist yet, named as
+      // positional members (glob characters escaped, as busybox matches them with fnmatch).
+      // A new folder is named once; its contents come with it. -k stays as a safety net.
+      `  sftpb_list=${shellQuotePosix(listFile)}`,
+      `  (set -C; : > "$sftpb_list") || exit 1`,
+      cleanupTrap('sftpb_list').replace(/^/gm, '  '),
+      `  if tar ${flags.replace('x', 't')} ${quotedArchive} > "$sftpb_list" 2>/dev/null; then`,
+      `    sftpb_t=${quotedTarget}; sftpb_d=`,
+      `    while IFS= read -r p || [ -n "$p" ]; do`,
+      `      q=$p`,
+      `      while :; do case "$q" in /*) q=\${q#/} ;; */) q=\${q%/} ;; *) break ;; esac; done`,
+      `      case "/$q/" in */../*) continue ;; esac`,
+      `      [ -n "$q" ] || continue`,
+      `      if [ -n "$sftpb_d" ]; then case "$q" in "$sftpb_d"/*) continue ;; esac; fi`,
+      `      if [ -e "$sftpb_t/$q" ] || [ -L "$sftpb_t/$q" ]; then continue; fi`,
+      `      case "$p" in */) sftpb_d=$q ;; esac`,
+      `      printf '%s\\n' "$p"`,
+      `    done < "$sftpb_list" | sed 's/[][*?\\\\]/\\\\&/g' | tr '\\n' '\\000' | xargs -0 -r tar -k ${flags} ${quotedArchive} -C ${quotedTarget} || { ${keptNote}; exit 1; }`,
+      `  else`,
+      // The archive could not be listed: plain -k, and say that existing files were kept.
+      `    tar -k ${flags} ${quotedArchive} -C ${quotedTarget} || { ${keptNote}; exit 1; }`,
+      `  fi`,
+      `else`,
+      // bsdtar (macOS) and others: -k keeps existing files silently.
+      `  tar -k ${flags} ${quotedArchive} -C ${quotedTarget}`,
+      `fi`
+    ].join('\n')
+  }
 
   let extractCmd: string
   switch (archiveType) {
     case 'zip':
-      extractCmd = `(command -v unzip >/dev/null 2>&1 && unzip -o -q ${quotedArchive} -d ${quotedTarget}) || (command -v python3 >/dev/null 2>&1 && python3 -m zipfile -e ${quotedArchive} ${quotedTarget}) || { echo "Ferramenta 'unzip' não encontrada." >&2; exit 127; }`
+      extractCmd = keep
+        ? `(command -v unzip >/dev/null 2>&1 && unzip -n -q ${quotedArchive} -d ${quotedTarget}) || (command -v python3 >/dev/null 2>&1 && python3 -c ${shellQuotePosix(PY_ZIP_EXTRACT_KEEP)} ${quotedArchive} ${quotedTarget}) || { ${stderrLine(t('worker.archive.toolNotFound', { tool: 'unzip' }))}; exit 127; }`
+        : `(command -v unzip >/dev/null 2>&1 && unzip -o -q ${quotedArchive} -d ${quotedTarget}) || (command -v python3 >/dev/null 2>&1 && python3 -m zipfile -e ${quotedArchive} ${quotedTarget}) || { ${stderrLine(t('worker.archive.toolNotFound', { tool: 'unzip' }))}; exit 127; }`
       break
     case 'tar.gz':
     case 'tgz':
-      extractCmd = `tar -xzf ${quotedArchive} -C ${quotedTarget}`
+      extractCmd = tarExtract('-xzf')
       break
     case 'tar':
-      extractCmd = `tar -xf ${quotedArchive} -C ${quotedTarget}`
+      extractCmd = tarExtract('-xf')
       break
     case 'tar.bz2':
-      extractCmd = `tar -xjf ${quotedArchive} -C ${quotedTarget}`
+      extractCmd = tarExtract('-xjf')
       break
     case 'tar.xz':
-      extractCmd = `tar -xJf ${quotedArchive} -C ${quotedTarget}`
+      extractCmd = tarExtract('-xJf')
       break
     case 'gz': {
       const outName = stripArchiveExtension(filename)
       const outFile = posixJoin(targetDir, outName)
-      extractCmd = `gzip -dc ${quotedArchive} > ${shellQuotePosix(outFile)}`
+      const tempFile = posixJoin(targetDir, `.${outName.slice(0, 100)}.${nonce}.part`)
+      extractCmd = [
+        `sftpb_out=${shellQuotePosix(outFile)}`,
+        `sftpb_tmp=${shellQuotePosix(tempFile)}`,
+        `if [ -d "$sftpb_out" ]; then ${stderrLine(t('worker.archive.targetIsFolder', { name: outName }))}; exit 1; fi`,
+        keep ? `if [ -e "$sftpb_out" ] || [ -L "$sftpb_out" ]; then exit 0; fi` : ':',
+        // noclobber: create the temp file only if it does not exist, so cleanup never removes a foreign file
+        `(set -C; : > "$sftpb_tmp") || exit 1`,
+        cleanupTrap('sftpb_tmp'),
+        `gzip -dc ${quotedArchive} > "$sftpb_tmp" || exit $?`,
+        `mv -f -- "$sftpb_tmp" "$sftpb_out"`
+      ].join('\n')
       break
     }
     case '7z':
-      extractCmd = `(command -v 7z >/dev/null 2>&1 || { echo "Ferramenta '7z' não instalada." >&2; exit 127; }) && 7z x -y ${quotedArchive} -o${quotedTarget}`
+      extractCmd = `(command -v 7z >/dev/null 2>&1 || { ${stderrLine(t('worker.archive.toolMissing', { tool: '7z' }))}; exit 127; }) && 7z x ${sevenZipFlags} ${quotedArchive} -o${quotedTarget}`
       break
     case 'rar':
-      extractCmd = `(command -v unrar >/dev/null 2>&1 && unrar x -o+ ${quotedArchive} ${quotedTarget}/) || (command -v 7z >/dev/null 2>&1 && 7z x -y ${quotedArchive} -o${quotedTarget}) || { echo "Ferramenta 'unrar' ou '7z' não instalada." >&2; exit 127; }`
+      extractCmd = `(command -v unrar >/dev/null 2>&1 && unrar x ${keep ? '-o-' : '-o+'} ${quotedArchive} ${quotedTarget}/) || (command -v 7z >/dev/null 2>&1 && 7z x ${sevenZipFlags} ${quotedArchive} -o${quotedTarget}) || { ${stderrLine(t('worker.archive.toolsMissing', { tool: 'unrar', alt: '7z' }))}; exit 127; }`
       break
   }
 
-  const command = `mkdir -p ${quotedTarget} && ${extractCmd}`
+  const command = `mkdir -p ${quotedTarget} || exit $?\n${extractCmd}`
   return { command, destinationDir: targetDir, archiveType }
+}
+
+/**
+ * Shell code that prints the archive's entry paths, one per line. Prints `<nonce> NOTOOL` when no
+ * listing tool is installed and `<nonce> RC <status>` with the lister's exit status.
+ */
+function listEntriesScript(archiveType: ArchiveType, quotedArchive: string, filename: string, nonce: string): string {
+  const noTool = `printf '%s NOTOOL\\n' ${nonce}`
+  const rc = `printf '\\n%s RC %s\\n' ${nonce} "$?"`
+  // `7z l -slt` prints one "Path = " line per entry after the "----------" separator
+  // (the block before it describes the archive itself).
+  const sevenZipList = `{ 7z l -slt ${quotedArchive}; ${rc}; } | sed -n -e '/^${nonce} RC /p' -e '/^----------$/,$ s/^Path = //p'`
+  const tarList = (flags: string) =>
+    `if command -v tar >/dev/null 2>&1; then tar ${flags} ${quotedArchive}; ${rc}; else ${noTool}; fi`
+  switch (archiveType) {
+    case 'zip':
+      return `if command -v unzip >/dev/null 2>&1; then unzip -Z1 ${quotedArchive}; ${rc}; elif command -v python3 >/dev/null 2>&1; then python3 -c ${shellQuotePosix(PY_ZIP_LIST)} ${quotedArchive}; ${rc}; else ${noTool}; fi`
+    case 'tar.gz':
+    case 'tgz':
+      return tarList('-tzf')
+    case 'tar':
+      return tarList('-tf')
+    case 'tar.bz2':
+      return tarList('-tjf')
+    case 'tar.xz':
+      return tarList('-tJf')
+    case 'gz':
+      return `printf '%s\\n' ${shellQuotePosix(stripArchiveExtension(filename))}; ${rc}`
+    case '7z':
+      return `if command -v 7z >/dev/null 2>&1; then ${sevenZipList}; else ${noTool}; fi`
+    case 'rar':
+      return `if command -v unrar >/dev/null 2>&1; then unrar lb ${quotedArchive}; ${rc}; elif command -v 7z >/dev/null 2>&1; then ${sevenZipList}; else ${noTool}; fi`
+  }
+}
+
+/**
+ * Builds a read-only POSIX shell command that lists the archive's entries and reports which of
+ * them already exist as files (or symlinks, or anything that is not a folder) in the extraction
+ * target. Entry names are untrusted data: they are only ever expanded inside double quotes, never
+ * evaluated. Leading "/" is stripped (every extractor does the same); entries with ".." are counted
+ * as unsafe and not checked. It also suggests a folder name that does not exist yet.
+ *
+ * Output (parsed by `parseExtractCheckOutput`): `C <path>` per conflict (at most
+ * EXTRACT_CHECK_MAX_LISTED), `<nonce> SUB <name>`, and a final
+ * `<nonce> END <entries> <conflicts> <unsafe> <rc> <truncated> <notool>`.
+ */
+export function buildExtractCheckCommand(
+  archivePath: string,
+  destinationDir?: string,
+  createSubfolder = false,
+  options: { nonce?: string; maxEntries?: number } = {}
+): ExtractCheckPlan {
+  const { filename, archiveType, baseDir, targetDir } = resolveExtractTarget(
+    archivePath,
+    destinationDir,
+    createSubfolder
+  )
+  const nonce = options.nonce || newNonce()
+  const quotedArchive = shellQuotePosix(archivePath)
+  const max = Math.max(1, Math.floor(options.maxEntries ?? EXTRACT_CHECK_MAX_ENTRIES))
+
+  const command = [
+    `sftpb_t=${shellQuotePosix(targetDir)}`,
+    `sftpb_b=${shellQuotePosix(baseDir)}`,
+    `sftpb_s=${shellQuotePosix(stripArchiveExtension(filename))}`,
+    // A folder name that does not exist yet: "name", "name-2", "name-3", ...
+    `sftpb_n=$sftpb_s; sftpb_i=2`,
+    `while { [ -e "$sftpb_b/$sftpb_n" ] || [ -L "$sftpb_b/$sftpb_n" ]; } && [ "$sftpb_i" -le ${MAX_NAME_SUGGESTIONS} ]; do sftpb_n="$sftpb_s-$sftpb_i"; sftpb_i=$((sftpb_i + 1)); done`,
+    `if [ ! -e "$sftpb_b/$sftpb_n" ] && [ ! -L "$sftpb_b/$sftpb_n" ]; then printf '%s SUB %s\\n' ${nonce} "$sftpb_n"; fi`,
+    // Nothing can conflict in a folder that does not exist yet.
+    `if [ ! -d "$sftpb_t" ]; then printf '%s END 0 0 0 0 0 0\\n' ${nonce}; exit 0; fi`,
+    `{ ${listEntriesScript(archiveType, quotedArchive, filename, nonce)}; } </dev/null 2>/dev/null | head -n ${max + 3} | {`,
+    `  e=0; c=0; u=0; rc=; tr=0; nt=0`,
+    `  while IFS= read -r p || [ -n "$p" ]; do`,
+    `    case "$p" in`,
+    `      '${nonce} NOTOOL') nt=1; continue ;;`,
+    `      '${nonce} RC '*) r=\${p#'${nonce} RC '}; if [ "\${rc:-0}" = 0 ]; then rc=$r; fi; continue ;;`,
+    `      '') continue ;;`,
+    `    esac`,
+    `    if [ "$e" -ge ${max} ]; then tr=1; break; fi`,
+    `    e=$((e + 1))`,
+    `    q=$p`,
+    `    while :; do case "$q" in /*) q=\${q#/} ;; */) q=\${q%/} ;; *) break ;; esac; done`,
+    `    case "/$q/" in */../*) u=$((u + 1)); continue ;; esac`,
+    `    [ -n "$q" ] || continue`,
+    `    if { [ -e "$sftpb_t/$q" ] || [ -L "$sftpb_t/$q" ]; } && [ ! -d "$sftpb_t/$q" ]; then`,
+    `      c=$((c + 1))`,
+    `      if [ "$c" -le ${EXTRACT_CHECK_MAX_LISTED} ]; then printf 'C %s\\n' "$q"; fi`,
+    `    fi`,
+    `  done`,
+    `  printf '%s END %s %s %s %s %s %s\\n' ${nonce} "$e" "$c" "$u" "\${rc:-x}" "$tr" "$nt"`,
+    `}`
+  ].join('\n')
+  return { command, nonce, archiveType, targetDir }
+}
+
+/** Parses the output of `buildExtractCheckCommand`. */
+export function parseExtractCheckOutput(stdout: string, plan: ExtractCheckPlan): ExtractCheckResult {
+  const conflicts: string[] = []
+  let suggestedSubfolder: string | null = null
+  let end: string[] | null = null
+  const marker = `${plan.nonce} `
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith('C ')) {
+      if (conflicts.length < EXTRACT_CHECK_MAX_LISTED) conflicts.push(line.slice(2))
+    } else if (line.startsWith(`${marker}SUB `)) {
+      suggestedSubfolder = line.slice(marker.length + 4) || null
+    } else if (line.startsWith(`${marker}END `)) {
+      end = line.slice(marker.length + 4).split(' ')
+    }
+  }
+  const result: ExtractCheckResult = {
+    archiveType: plan.archiveType,
+    targetDir: plan.targetDir,
+    checked: false,
+    entriesChecked: 0,
+    conflicts,
+    conflictCount: conflicts.length,
+    truncated: false,
+    unsafeCount: 0,
+    suggestedSubfolder
+  }
+  if (!end || end.length < 6) {
+    result.uncheckedReason = 'listFailed'
+    return result
+  }
+  const [entries, conflictCount, unsafe, rc, truncated, noTool] = end
+  result.entriesChecked = Number(entries) || 0
+  result.conflictCount = Math.max(Number(conflictCount) || 0, conflicts.length)
+  result.unsafeCount = Number(unsafe) || 0
+  result.truncated = truncated === '1'
+  if (noTool === '1') {
+    result.uncheckedReason = 'toolMissing'
+    return result
+  }
+  // Without a status line the listing was cut off by the entry cap (truncated) - that is fine.
+  // A non-zero status means the archive could not be read completely.
+  if (!result.truncated && rc !== '0') {
+    result.uncheckedReason = 'listFailed'
+    return result
+  }
+  result.checked = true
+  return result
 }

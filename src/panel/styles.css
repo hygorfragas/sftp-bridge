@@ -626,6 +626,26 @@ textarea {
   max-height: 210px;
   overflow-y: auto;
 }
+/* Archive entries that already exist (extract conflict dialog) */
+.archive-conflict-list {
+  margin: 0;
+  padding: 6px 10px;
+  list-style: none;
+  max-height: 180px;
+  overflow-y: auto;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 5%, var(--card));
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.archive-conflict-list li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .conflict-item {
   border-radius: var(--radius);
   border: 1px solid var(--border);
