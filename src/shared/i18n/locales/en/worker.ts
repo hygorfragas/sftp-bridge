@@ -114,5 +114,6 @@ export default {
   'worker.archive.targetIsFolder': '"{name}" is a folder and cannot be replaced.',
   'worker.archive.invalidFolderName': 'Invalid folder name: "{name}"',
   'worker.archive.commandFailed': 'The archive command failed.',
-  'worker.archive.keptWithErrors': 'Existing files were left unchanged; tar reported the problems above.'
+  'worker.archive.keptWithErrors': 'Existing files were left unchanged; tar reported the problems above.',
+  'worker.archive.cancelled': 'The operation was cancelled.'
 }

@@ -28,14 +28,12 @@ import {
   discoverAllHosts,
   type StoredHostBinding
 } from './host-discovery.ts'
+import { ArchiveJobs } from './archive-jobs.ts'
 import {
   checkCompressLocal,
-  checkExtractLocal,
   chmodLocal,
-  compressLocal,
   createFileLocal,
   deleteLocal,
-  extractLocal,
   getLocalHome,
   listLocalDir,
   mkdirLocal,
@@ -44,10 +42,14 @@ import {
   readLocalText,
   renameLocal,
   searchLocalRecursive,
+  startCheckExtractLocal,
+  startCompressLocal,
+  startExtractLocal,
   startLocalTail,
   writeLocalText
 } from './local-fs.ts'
 import { type RemoteTransport, SFTP_OPEN_FLAGS, SshSftpTransport } from './ssh-sftp-client.ts'
+import type { RunningTask } from './running-command.ts'
 import { TransferManager } from './transfer-manager.ts'
 import type { TailHandle } from './transport-types.ts'
 
@@ -77,6 +79,7 @@ const DEFAULT_SETTINGS: PluginUserSettings = {
 let activeTransportsRef: Map<string, RemoteTransport> | null = null
 let activeManager: TransferManager | null = null
 let activeHostPollTimer: ReturnType<typeof setInterval> | null = null
+let activeArchiveJobs: ArchiveJobs | null = null
 const activeTails = new Map<string, { stop: () => void }>()
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -89,6 +92,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     .catch(() => undefined)
   activeTransportsRef = transports
+  const archiveJobs = new ArchiveJobs()
+  activeArchiveJobs = archiveJobs
   const hostStates = new Map<string, HostSftpState>()
   const manuallyDisconnected = new Set<string>()
   const activeChunkUploads = new Map<
@@ -275,12 +280,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   function handle<K extends keyof import('orca').PluginRequests>(
     name: K,
     fn: (
-      input: import('orca').PluginRequestInput<K>
+      input: import('orca').PluginRequestInput<K>,
+      context?: import('orca/worker').PanelRequestContext
     ) =>
       | import('orca').PluginRequestOutput<K>
       | Promise<import('orca').PluginRequestOutput<K>>
   ): void {
-    orca.panels.handle(name, async (input) => toJson(await fn(input)))
+    orca.panels.handle(name, async (input, context) => toJson(await fn(input, context)))
   }
 
   function post<K extends keyof import('orca').PluginPanelEvents>(
@@ -867,12 +873,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true as const }
   })
 
-  handle('fs.search', async ({ side, rootPath, query, hostId, maxResults }) => {
+  handle('fs.search', async ({ side, rootPath, query, hostId, maxResults }, context) => {
     if (side === 'local') {
       return searchLocalRecursive(rootPath, query, maxResults)
     }
     const transport = await resolveActiveTransport(hostId)
-    return transport.searchRecursive(rootPath, query, maxResults)
+    return transport.searchRecursive(rootPath, query, maxResults, context?.signal)
   })
 
   handle('fs.uploadChunkInit', async ({ hostId, targetDir, name, backupBeforeOverwrite }) => {
@@ -1015,14 +1021,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true as const }
   })
 
+  // Archive jobs: no time limit; the panel waits with `archive.wait` and can cancel them.
   handle('fs.compress', async ({ side, cwd, names, archiveName, format, replace, hostId }) => {
-    if (side === 'local') {
-      const archivePath = await compressLocal(cwd, names, archiveName, format, Boolean(replace))
-      return { archivePath }
-    }
-    const transport = await resolveActiveTransport(hostId)
-    const archivePath = await transport.compress(cwd, names, archiveName, format, Boolean(replace))
-    return { archivePath }
+    const { archivePath, task } =
+      side === 'local'
+        ? startCompressLocal(cwd, names, archiveName, format, Boolean(replace))
+        : (await resolveActiveTransport(hostId)).startCompress(cwd, names, archiveName, format, Boolean(replace))
+    return { jobId: archiveJobs.start(mapTask(task, () => ({}))), archivePath }
   })
 
   handle('fs.compressCheck', async ({ side, cwd, names, archiveName, format, hostId }) => {
@@ -1035,22 +1040,24 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   handle('fs.extract', async ({ side, archivePath, destinationDir, createSubfolder, subfolderName, mode, hostId }) => {
     const options = { mode: mode === 'overwrite' ? ('overwrite' as const) : ('keep' as const), subfolderName }
-    if (side === 'local') {
-      const extractedTo = await extractLocal(archivePath, destinationDir, createSubfolder, options)
-      return { extractedTo }
-    }
-    const transport = await resolveActiveTransport(hostId)
-    const extractedTo = await transport.extract(archivePath, destinationDir, createSubfolder, options)
-    return { extractedTo }
+    const { extractedTo, task } =
+      side === 'local'
+        ? startExtractLocal(archivePath, destinationDir, createSubfolder, options)
+        : (await resolveActiveTransport(hostId)).startExtract(archivePath, destinationDir, createSubfolder, options)
+    return { jobId: archiveJobs.start(mapTask(task, () => ({}))), extractedTo }
   })
 
   handle('fs.extractCheck', async ({ side, archivePath, destinationDir, createSubfolder, hostId }) => {
-    if (side === 'local') {
-      return checkExtractLocal(archivePath, destinationDir, createSubfolder)
-    }
-    const transport = await resolveActiveTransport(hostId)
-    return transport.checkExtract(archivePath, destinationDir, createSubfolder)
+    const task =
+      side === 'local'
+        ? startCheckExtractLocal(archivePath, destinationDir, createSubfolder)
+        : (await resolveActiveTransport(hostId)).startCheckExtract(archivePath, destinationDir, createSubfolder)
+    return { jobId: archiveJobs.start(mapTask(task, (check) => ({ check }))) }
   })
+
+  handle('archive.wait', async ({ jobId }, context) => archiveJobs.wait(jobId, context?.signal))
+
+  handle('archive.cancel', async ({ jobId }) => ({ found: archiveJobs.cancel(jobId) }))
 
   handle('editor.read', async ({ side, path, hostId, forceText }) => {
     // Cap at 700 KB so JSON RPC stays comfortably under Orca's 1 MiB response limit
@@ -1374,11 +1381,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.log('SFTP Bridge worker activated')
 }
 
+/** Maps a task's result, keeping its cancel. */
+function mapTask<T, U>(task: RunningTask<T>, map: (value: T) => U): RunningTask<U> {
+  return { result: task.result.then(map), cancel: () => task.cancel() }
+}
+
 export async function deactivate(): Promise<void> {
   if (activeHostPollTimer) {
     clearInterval(activeHostPollTimer)
     activeHostPollTimer = null
   }
+  // Stop running archive jobs (local process groups, remote commands) before the connections close.
+  await activeArchiveJobs?.cancelAll()
+  activeArchiveJobs = null
   for (const t of activeTails.values()) t.stop()
   activeTails.clear()
   activeManager?.shutdown()

@@ -109,5 +109,6 @@ export default {
   'worker.archive.targetIsFolder': '"{name}" é uma pasta e não pode ser substituída.',
   'worker.archive.invalidFolderName': 'Nome de pasta inválido: "{name}"',
   'worker.archive.commandFailed': 'O comando de compactação/descompactação falhou.',
-  'worker.archive.keptWithErrors': 'Os arquivos existentes não foram alterados; o tar relatou os problemas acima.'
+  'worker.archive.keptWithErrors': 'Os arquivos existentes não foram alterados; o tar relatou os problemas acima.',
+  'worker.archive.cancelled': 'A operação foi cancelada.'
 } satisfies Record<keyof typeof en, string>

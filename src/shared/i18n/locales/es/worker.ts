@@ -109,5 +109,6 @@ export default {
   'worker.archive.targetIsFolder': '"{name}" es una carpeta y no se puede reemplazar.',
   'worker.archive.invalidFolderName': 'Nombre de carpeta no válido: "{name}"',
   'worker.archive.commandFailed': 'El comando de compresión/descompresión ha fallado.',
-  'worker.archive.keptWithErrors': 'Los archivos existentes no se han modificado; tar informó de los problemas anteriores.'
+  'worker.archive.keptWithErrors': 'Los archivos existentes no se han modificado; tar informó de los problemas anteriores.',
+  'worker.archive.cancelled': 'Se canceló la operación.'
 } satisfies Record<keyof typeof en, string>

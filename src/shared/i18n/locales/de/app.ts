@@ -40,6 +40,9 @@ export default {
 
   'app.extract.running': '{name} wird entpackt...',
   'app.extract.done': 'Entpackt nach {path}',
+  'app.extract.cancelled': 'Entpacken abgebrochen. Bereits entpackte Dateien bleiben in {path}; die letzte ist eventuell unvollständig.',
+  'app.extractCheck.running': 'Inhalt von {name} wird geprüft...',
+  'app.extractCheck.cancelled': 'Entpacken abgebrochen. Es wurde nichts entpackt.',
   'app.copyPath.done': 'Pfad kopiert',
 
   'app.pane.sendTo': 'An {target} senden',
@@ -108,6 +111,12 @@ export default {
   'app.chmod.done': 'Berechtigungen auf {mode} geändert',
 
   'app.compress.done': 'Gepackt: {name}',
+  'app.compress.running': '{name} wird gepackt...',
+  'app.compress.cancelled': 'Packen abgebrochen. {name} wurde weder angelegt noch verändert.',
+  'app.archiveJob.cancel': 'Abbrechen',
+  'app.archiveJob.cancelTitle': 'Diesen Vorgang stoppen',
+  'app.archiveJob.cancelling': 'Wird abgebrochen...',
+  'app.archiveJob.lost': 'Das Plugin wurde neu gestartet, daher ist unklar, wie dieser Vorgang ausgegangen ist. Aktualisiere den Ordner, um es zu prüfen.',
   'app.delete.done_one': '{count} Element gelöscht',
   'app.delete.done_other': '{count} Elemente gelöscht'
 } satisfies Record<keyof typeof en, string>

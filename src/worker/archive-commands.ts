@@ -14,12 +14,16 @@ export interface ArchiveCommandPlan {
   command: string
   outputPath: string
   format: ArchiveFormat
+  /** Temp files the command may leave behind when it is killed (removed on cancel). */
+  tempPaths: string[]
 }
 
 export interface ExtractCommandPlan {
   command: string
   destinationDir: string
   archiveType: ArchiveType
+  /** Temp files the command may leave behind when it is killed (removed on cancel). */
+  tempPaths: string[]
 }
 
 export interface ExtractCheckPlan {
@@ -172,7 +176,7 @@ export function buildCompressCommand(
       : `if ${existsTest}; then ${stderrLine(t('worker.archive.targetExists', { name: finalName }))}; exit 1; fi`,
     `mv -f -- "$sftpb_tmp" "$sftpb_out"`
   ].join('\n')
-  return { command, outputPath, format }
+  return { command, outputPath, format, tempPaths: [posixJoin(cwd, tempName)] }
 }
 
 function resolveExtractTarget(
@@ -246,12 +250,14 @@ export function buildExtractCommand(
   const sevenZipFlags = keep ? '-aos -y' : '-y'
 
   const nonce = options.nonce || newNonce()
+  const tempPaths: string[] = []
 
   const tarExtract = (flags: string): string => {
     const plain = `tar ${flags} ${quotedArchive} -C ${quotedTarget}`
     if (!keep) return plain
     const keptNote = stderrLine(t('worker.archive.keptWithErrors'))
     const listFile = posixJoin(targetDir, `.${stripArchiveExtension(filename).slice(0, 100)}.${nonce}.list`)
+    tempPaths.push(listFile)
     return [
       // GNU tar: -k reports every existing file as an error; --skip-old-files skips silently.
       `if tar --version 2>/dev/null | grep 'GNU tar' >/dev/null 2>&1; then`,
@@ -311,6 +317,7 @@ export function buildExtractCommand(
       const outName = stripArchiveExtension(filename)
       const outFile = posixJoin(targetDir, outName)
       const tempFile = posixJoin(targetDir, `.${outName.slice(0, 100)}.${nonce}.part`)
+      tempPaths.push(tempFile)
       extractCmd = [
         `sftpb_out=${shellQuotePosix(outFile)}`,
         `sftpb_tmp=${shellQuotePosix(tempFile)}`,
@@ -333,7 +340,7 @@ export function buildExtractCommand(
   }
 
   const command = `mkdir -p ${quotedTarget} || exit $?\n${extractCmd}`
-  return { command, destinationDir: targetDir, archiveType }
+  return { command, destinationDir: targetDir, archiveType, tempPaths }
 }
 
 /**

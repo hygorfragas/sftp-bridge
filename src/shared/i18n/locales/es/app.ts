@@ -40,6 +40,9 @@ export default {
 
   'app.extract.running': 'Descomprimiendo {name}...',
   'app.extract.done': 'Extraído en {path}',
+  'app.extract.cancelled': 'Descompresión cancelada. Los archivos ya extraídos permanecen en {path}; el último puede estar incompleto.',
+  'app.extractCheck.running': 'Comprobando el contenido de {name}...',
+  'app.extractCheck.cancelled': 'Descompresión cancelada. No se ha extraído nada.',
   'app.copyPath.done': 'Ruta copiada',
 
   'app.pane.sendTo': 'Enviar a {target}',
@@ -108,6 +111,12 @@ export default {
   'app.chmod.done': 'Permisos cambiados a {mode}',
 
   'app.compress.done': 'Comprimido: {name}',
+  'app.compress.running': 'Comprimiendo {name}...',
+  'app.compress.cancelled': 'Compresión cancelada. {name} no se ha creado ni modificado.',
+  'app.archiveJob.cancel': 'Cancelar',
+  'app.archiveJob.cancelTitle': 'Detener esta operación',
+  'app.archiveJob.cancelling': 'Cancelando...',
+  'app.archiveJob.lost': 'El worker del plugin se reinició, así que no se sabe cómo terminó esta operación. Actualiza la carpeta para comprobarlo.',
   'app.delete.done_one': '{count} elemento eliminado',
   'app.delete.done_other': '{count} elementos eliminados'
 } satisfies Record<keyof typeof en, string>

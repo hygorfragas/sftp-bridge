@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import '../src/protocol.ts'
 import * as workerMod from '../dist/worker.mjs'
+import { compressJob, extractJob } from './helpers/archive-jobs.ts'
 
 test('worker handles local FS, quick editor, compress/extract, bookmarks and commands', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sftp-bridge-worker-'))
@@ -45,7 +46,7 @@ test('worker handles local FS, quick editor, compress/extract, bookmarks and com
     assert.equal(await readFile(fileRes.createdPath, 'utf8'), '# Updated via QuickEditor\nLine 2')
 
     // Compress locally as tar.gz & extract to subfolder
-    const comp = await worker.request('fs.compress', {
+    const comp = await compressJob(worker, {
       side: 'local',
       cwd: dir,
       names: ['docs'],
@@ -54,7 +55,7 @@ test('worker handles local FS, quick editor, compress/extract, bookmarks and com
     })
     assert.equal(comp.archivePath, join(dir, 'bundle.tar.gz'))
 
-    const ext = await worker.request('fs.extract', {
+    const ext = await extractJob(worker, {
       side: 'local',
       archivePath: comp.archivePath,
       destinationDir: dir,

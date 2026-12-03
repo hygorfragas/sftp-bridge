@@ -39,6 +39,9 @@ export default {
 
   'app.extract.running': 'Extracting {name}...',
   'app.extract.done': 'Extracted to {path}',
+  'app.extract.cancelled': 'Extraction cancelled. Files extracted so far remain in {path}; the last one may be incomplete.',
+  'app.extractCheck.running': 'Checking the contents of {name}...',
+  'app.extractCheck.cancelled': 'Extraction cancelled. Nothing was extracted.',
   'app.copyPath.done': 'Path copied',
 
   'app.pane.sendTo': 'Send to {target}',
@@ -107,6 +110,12 @@ export default {
   'app.chmod.done': 'Permissions changed to {mode}',
 
   'app.compress.done': 'Compressed: {name}',
+  'app.compress.running': 'Compressing {name}...',
+  'app.compress.cancelled': 'Compression cancelled. {name} was not created or changed.',
+  'app.archiveJob.cancel': 'Cancel',
+  'app.archiveJob.cancelTitle': 'Stop this operation',
+  'app.archiveJob.cancelling': 'Cancelling...',
+  'app.archiveJob.lost': 'The plugin worker restarted, so the outcome of this operation is unknown. Refresh the folder to check.',
   'app.delete.done_one': '{count} item deleted',
   'app.delete.done_other': '{count} items deleted'
 }

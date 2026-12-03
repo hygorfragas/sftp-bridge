@@ -6,6 +6,7 @@ import { deduplicateHostsForDisplay } from '../shared/host-display.ts'
 import { getLocale, setLocale, t } from '../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
+  ArchiveJobState,
   BookmarkEntry,
   ConnectionStatus,
   EditorFilePayload,
@@ -169,6 +170,8 @@ function App() {
   const [connectionsOpen, setConnectionsOpen] = useState(false)
   const [modal, setModal] = useState<ModalState>(null)
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null)
+  // Archive jobs (compress, extract, extract check) that are still running, shown with a Cancel action
+  const [archiveJobs, setArchiveJobs] = useState<Array<{ jobId: string; label: string; cancelling: boolean }>>([])
   const [splitRatio, setSplitRatio] = useState(50)
   const [draggingSplit, setDraggingSplit] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -212,6 +215,51 @@ function App() {
     if (toastTimer.current) clearTimeout(toastTimer.current)
     toastTimer.current = setTimeout(() => setToast(null), isError ? 4500 : 2800)
   }, [])
+
+  /**
+   * Follows an archive job until it ends: one `archive.wait` request at a time (the worker answers
+   * within 20 s), shown in the job bar with a Cancel action meanwhile. There is no time limit.
+   */
+  const followArchiveJob = useCallback(async (jobId: string, label: string): Promise<ArchiveJobState> => {
+    setArchiveJobs((prev) => [...prev, { jobId, label, cancelling: false }])
+    try {
+      let failures = 0
+      for (;;) {
+        try {
+          const state = await requestWorker('archive.wait', { jobId })
+          if (state.status !== 'running') return state
+          failures = 0
+        } catch (err) {
+          // A transient bridge error: ask again (a restarted worker answers "unknown").
+          if (++failures >= 3) return { status: 'failed', error: err instanceof Error ? err.message : String(err) }
+          await new Promise((r) => setTimeout(r, 1000))
+        }
+      }
+    } finally {
+      setArchiveJobs((prev) => prev.filter((j) => j.jobId !== jobId))
+    }
+  }, [])
+
+  const cancelArchiveJob = useCallback(
+    (jobId: string) => {
+      setArchiveJobs((prev) => prev.map((j) => (j.jobId === jobId ? { ...j, cancelling: true } : j)))
+      void requestWorker('archive.cancel', { jobId }).catch((err) => {
+        // The job runs on: offer Cancel again.
+        setArchiveJobs((prev) => prev.map((j) => (j.jobId === jobId ? { ...j, cancelling: false } : j)))
+        notify(err instanceof Error ? err.message : String(err), true)
+      })
+    },
+    [notify]
+  )
+
+  /** Reports a job that neither finished nor was cancelled. */
+  const notifyJobProblem = useCallback(
+    (state: ArchiveJobState) => {
+      if (state.status === 'failed') notify(state.error, true)
+      else if (state.status === 'unknown') notify(t('app.archiveJob.lost'), true)
+    },
+    [notify]
+  )
 
   const getEndpointTitle = useCallback(
     (endpoint: PaneEndpoint | null): string => {
@@ -1205,15 +1253,19 @@ function App() {
   ): Promise<void> => {
     const pane = getPane(paneId)
     if (!pane.endpoint) return
-    notify(t('app.extract.running', { name: entry.name }))
+    // Resolves once the job started (invalid input is rejected here); the job bar shows the rest.
     const res = await requestWorker('fs.extract', {
       side: pane.endpoint.kind,
       archivePath: entry.path,
       ...opts,
       hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
     })
-    notify(t('app.extract.done', { path: res.extractedTo }))
-    await refreshPane(paneId)
+    void followArchiveJob(res.jobId, t('app.extract.running', { name: entry.name })).then(async (state) => {
+      if (state.status === 'done') notify(t('app.extract.done', { path: res.extractedTo }))
+      else if (state.status === 'cancelled') notify(t('app.extract.cancelled', { path: res.extractedTo }))
+      else notifyJobProblem(state)
+      await refreshPane(paneId)
+    })
   }
 
   /** Compresses `entries` of `paneId` into `archiveName`; `replace` replaces an existing archive. */
@@ -1236,8 +1288,13 @@ function App() {
       replace,
       hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
     })
-    notify(t('app.compress.done', { name: posixBasename(res.archivePath) }))
-    await refreshPane(paneId)
+    const name = posixBasename(res.archivePath)
+    void followArchiveJob(res.jobId, t('app.compress.running', { name })).then(async (state) => {
+      if (state.status === 'done') notify(t('app.compress.done', { name }))
+      else if (state.status === 'cancelled') notify(t('app.compress.cancelled', { name }))
+      else notifyJobProblem(state)
+      await refreshPane(paneId)
+    })
   }
 
   /**
@@ -1300,7 +1357,18 @@ function App() {
       const destinationDir = pane.path
       // Look before extracting: existing files are never overwritten without asking.
       void requestWorker('fs.extractCheck', { side, archivePath: entry.path, destinationDir, createSubfolder, hostId })
-        .then(async (check) => {
+        .then(async ({ jobId }) => {
+          // Listing a large archive can take long: it is a job with a Cancel action, too.
+          const state = await followArchiveJob(jobId, t('app.extractCheck.running', { name: entry.name }))
+          if (state.status === 'cancelled') {
+            notify(t('app.extractCheck.cancelled'))
+            return
+          }
+          if (state.status !== 'done' || !state.check) {
+            notifyJobProblem(state)
+            return
+          }
+          const check = state.check
           if (check.checked && check.conflictCount === 0 && !check.truncated) {
             await runExtract(paneId, entry, { destinationDir, createSubfolder, mode: 'keep' })
             return
@@ -1454,13 +1522,17 @@ function App() {
         onDropExternalFiles={
           side === 'remote' ? (files) => void uploadExternalFinderFiles(paneId, files) : undefined
         }
-        onRecursiveSearch={(q) =>
-          requestWorker('fs.search', {
-            side,
-            rootPath: pane.path || pane.homePath || '.',
-            query: q,
-            hostId
-          })
+        onRecursiveSearch={(q, signal) =>
+          requestWorker(
+            'fs.search',
+            {
+              side,
+              rootPath: pane.path || pane.homePath || '.',
+              query: q,
+              hostId
+            },
+            { signal }
+          )
         }
         onOpenSearchResult={(res) => void handleOpenSearchResult(paneId, res)}
         canTransfer={canTransfer}
@@ -2170,7 +2242,27 @@ function App() {
         />
       )}
 
-      {toast && <div class={`toast ${toast.isError ? 'error' : ''}`}>{toast.text}</div>}
+      {(archiveJobs.length > 0 || toast) && (
+        <div class="bottom-stack">
+          {archiveJobs.map((job) => (
+            <div key={job.jobId} class="archive-job" role="status">
+              <span class="archive-job-spinner" aria-hidden="true" />
+              <span class="archive-job-label" title={job.label}>
+                {job.label}
+              </span>
+              <button
+                class="btn xs"
+                disabled={job.cancelling}
+                title={t('app.archiveJob.cancelTitle')}
+                onClick={() => cancelArchiveJob(job.jobId)}
+              >
+                {job.cancelling ? t('app.archiveJob.cancelling') : t('app.archiveJob.cancel')}
+              </button>
+            </div>
+          ))}
+          {toast && <div class={`toast ${toast.isError ? 'error' : ''}`}>{toast.text}</div>}
+        </div>
+      )}
     </div>
   )
 }

@@ -108,5 +108,6 @@ export default {
   'worker.archive.targetIsFolder': '„{name}“ ist ein Ordner und kann nicht ersetzt werden.',
   'worker.archive.invalidFolderName': 'Ungültiger Ordnername: „{name}“',
   'worker.archive.commandFailed': 'Der Archivbefehl ist fehlgeschlagen.',
-  'worker.archive.keptWithErrors': 'Vorhandene Dateien blieben unverändert; tar hat die Probleme oben gemeldet.'
+  'worker.archive.keptWithErrors': 'Vorhandene Dateien blieben unverändert; tar hat die Probleme oben gemeldet.',
+  'worker.archive.cancelled': 'Der Vorgang wurde abgebrochen.'
 } satisfies Record<keyof typeof en, string>

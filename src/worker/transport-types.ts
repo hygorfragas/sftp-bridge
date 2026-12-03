@@ -7,6 +7,7 @@ import type {
   FileEntry,
   SearchResultEntry
 } from '../shared/types.ts'
+import type { RunningTask } from './running-command.ts'
 
 export interface TailHandle {
   stop: () => void
@@ -43,16 +44,31 @@ export interface RemoteTransport {
   writeChunk(handle: Buffer, buffer: Buffer, offset: number, length: number, position: number): Promise<void>
   closeHandle(handle: Buffer): Promise<void>
   unlink(remotePath: string): Promise<void>
-  compress(cwd: string, names: string[], archiveName: string, format: ArchiveFormat, replace?: boolean): Promise<string>
+  /** Starts compressing on the host; no time limit, cancellable. Invalid input throws right away. */
+  startCompress(
+    cwd: string,
+    names: string[],
+    archiveName: string,
+    format: ArchiveFormat,
+    replace?: boolean
+  ): { archivePath: string; task: RunningTask<void> }
   checkCompress(cwd: string, names: string[], archiveName: string, format: ArchiveFormat): Promise<CompressCheckResult>
-  extract(
+  /** Starts extracting on the host; no time limit, cancellable. Invalid input throws right away. */
+  startExtract(
     archivePath: string,
     destinationDir: string,
     createSubfolder?: boolean,
     options?: { mode?: ExtractMode; subfolderName?: string }
-  ): Promise<string>
-  checkExtract(archivePath: string, destinationDir: string, createSubfolder?: boolean): Promise<ExtractCheckResult>
-  searchRecursive(rootPath: string, query: string, maxResults?: number): Promise<{ results: SearchResultEntry[]; truncated: boolean }>
+  ): { extractedTo: string; task: RunningTask<void> }
+  /** Starts the extract conflict check on the host; no time limit, cancellable. */
+  startCheckExtract(archivePath: string, destinationDir: string, createSubfolder?: boolean): RunningTask<ExtractCheckResult>
+  /** `signal` aborts the search (the panel stopped waiting); the remote search process is stopped. */
+  searchRecursive(
+    rootPath: string,
+    query: string,
+    maxResults?: number,
+    signal?: AbortSignal
+  ): Promise<{ results: SearchResultEntry[]; truncated: boolean }>
   startTail(
     remotePath: string,
     lines: number,

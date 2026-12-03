@@ -1,4 +1,4 @@
-import { type ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process'
+import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -38,9 +38,25 @@ import {
   resolveArchiveName,
   suggestFreeArchiveName
 } from './archive-commands.ts'
+import {
+  collectLinesWithBudget,
+  type ExecChannel,
+  type ExecOpener,
+  openSshExecOpener,
+  startRemoteCommand
+} from './remote-exec.ts'
+import { commandTask, type CommandOptions, type RunningCommand, type RunningTask } from './running-command.ts'
 import { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS, type TailHandle } from './transport-types.ts'
 
 export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
+
+/** Time budget of a remote subfolder search (below Orca's 30 s panel request timeout). */
+const SEARCH_BUDGET_MS = 15_000
+
+/** Error message of a remote command that failed without writing to stderr. */
+function remoteFailure(code: number | null): string {
+  return code === null ? t('worker.ssh.commandFailed') : t('worker.ssh.commandExitCode', { code })
+}
 
 const S_IFMT = 0o170000
 const S_IFDIR = 0o040000
@@ -185,7 +201,7 @@ function buildOpenSshCandidates(profile: HostProfile): OpenSshTarget[] {
  */
 async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
   sftp: SftpLike
-  execCommand: (cmd: string) => Promise<string>
+  openExec: ExecOpener
   streamCommand: (cmd: string, onChunk: (chunk: string) => void, onClose: (reason?: string) => void) => TailHandle
   destroy: () => void
   onClose: (cb: () => void) => void
@@ -304,21 +320,8 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
       if (settled) return
       settled = true
 
-      const execCommand = (cmd: string): Promise<string> =>
-        new Promise((res, rej) => {
-          execFile(
-            'ssh',
-            [...extraArgs, target, '--', cmd],
-            { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 },
-            (err, stdout, stderr) => {
-              if (err) {
-                rej(new Error(stderr?.trim() || err.message || t('worker.ssh.commandFailed')))
-                return
-              }
-              res(stdout)
-            }
-          )
-        })
+      // One `ssh ... -- <command>` process per command; no time limit (see startRemoteCommand).
+      const openExec = openSshExecOpener([...extraArgs, target])
 
       const streamCommand = (
         cmd: string,
@@ -341,7 +344,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
 
       resolvePromise({
         sftp: sftpInstance,
-        execCommand,
+        openExec,
         streamCommand,
         destroy: () => {
           try {
@@ -374,7 +377,7 @@ async function createSsh2Session(
   hostOverride?: string
 ): Promise<{
   sftp: SftpLike
-  execCommand: (cmd: string) => Promise<string>
+  openExec: ExecOpener
   streamCommand: (cmd: string, onChunk: (chunk: string) => void, onClose: (reason?: string) => void) => TailHandle
   destroy: () => void
   onClose: (cb: () => void) => void
@@ -446,28 +449,32 @@ async function createSsh2Session(
         if (settled) return
         settled = true
 
-        const execCommand = (cmd: string): Promise<string> =>
+        const openExec: ExecOpener = (cmd) =>
           new Promise((res, rej) => {
             client.exec(cmd, (execErr, stream) => {
               if (execErr) {
                 rej(execErr)
                 return
               }
-              let stdout = ''
-              let stderr = ''
-              stream.on('data', (d: Buffer) => {
-                stdout += d.toString('utf8')
-              })
-              stream.stderr.on('data', (d: Buffer) => {
-                stderr += d.toString('utf8')
-              })
-              stream.on('close', (code: number | null) => {
-                if (code && code !== 0) {
-                  rej(new Error(stderr.trim() || t('worker.ssh.commandExitCode', { code })))
-                } else {
-                  res(stdout)
+              const channel: ExecChannel = {
+                onStdout: (cb) => {
+                  stream.on('data', cb)
+                },
+                onStderr: (cb) => {
+                  stream.stderr.on('data', cb)
+                },
+                onClose: (cb) => {
+                  stream.on('close', (code: number | null) => cb(typeof code === 'number' ? code : null))
+                },
+                close: () => {
+                  try {
+                    stream.close()
+                  } catch {
+                    // already closed
+                  }
                 }
-              })
+              }
+              res(channel)
             })
           })
 
@@ -509,7 +516,7 @@ async function createSsh2Session(
 
         resolvePromise({
           sftp: sftp as unknown as SftpLike,
-          execCommand,
+          openExec,
           streamCommand,
           destroy: () => {
             try {
@@ -540,7 +547,9 @@ export class SshSftpTransport implements RemoteTransport {
   readonly mode: 'openssh-sftp' | 'ssh2-sftp'
   private _alive = true
   private readonly sftp: SftpLike
-  private readonly execCommand: (cmd: string) => Promise<string>
+  private readonly openExec: ExecOpener
+  /** Remote commands that are still running; stopped before the connection is closed. */
+  private readonly running = new Set<RunningCommand>()
   private readonly streamCommand: (
     cmd: string,
     onChunk: (chunk: string) => void,
@@ -553,7 +562,7 @@ export class SshSftpTransport implements RemoteTransport {
     hostName: string
     mode: 'openssh-sftp' | 'ssh2-sftp'
     sftp: SftpLike
-    execCommand: (cmd: string) => Promise<string>
+    openExec: ExecOpener
     streamCommand: (
       cmd: string,
       onChunk: (chunk: string) => void,
@@ -566,7 +575,7 @@ export class SshSftpTransport implements RemoteTransport {
     this.hostName = params.hostName
     this.mode = params.mode
     this.sftp = params.sftp
-    this.execCommand = params.execCommand
+    this.openExec = params.openExec
     this.streamCommand = params.streamCommand
     this.destroyFn = params.destroy
     params.onClose(() => {
@@ -944,16 +953,24 @@ export class SshSftpTransport implements RemoteTransport {
     return { mtimeMs: st.mtimeMs, size: buf.length }
   }
 
-  async compress(
+  /** Runs a remote command (no time limit) that `destroy()` stops before closing the connection. */
+  private run(command: string, options: CommandOptions = {}): RunningCommand {
+    const running = startRemoteCommand(this.openExec, command, options)
+    this.running.add(running)
+    void running.outcome.finally(() => this.running.delete(running))
+    return running
+  }
+
+  startCompress(
     cwd: string,
     names: string[],
     archiveName: string,
     format: ArchiveFormat,
     replace = false
-  ): Promise<string> {
+  ): { archivePath: string; task: RunningTask<void> } {
     const plan = buildCompressCommand(cwd, names, archiveName, format, { replace })
-    await this.execCommand(plan.command)
-    return plan.outputPath
+    const command = this.run(plan.command, { maxBuffer: 4 * 1024 * 1024, tempPaths: plan.tempPaths })
+    return { archivePath: plan.outputPath, task: commandTask(command, () => undefined, remoteFailure) }
   }
 
   /** lstat-based, so a dangling symlink also counts as existing. */
@@ -977,27 +994,34 @@ export class SshSftpTransport implements RemoteTransport {
     return { archivePath: outputPath, archiveName: finalName, exists, suggestedName }
   }
 
-  async extract(
+  startExtract(
     archivePath: string,
     destinationDir: string,
     createSubfolder = false,
     options: { mode?: ExtractMode; subfolderName?: string } = {}
-  ): Promise<string> {
+  ): { extractedTo: string; task: RunningTask<void> } {
     const plan = buildExtractCommand(archivePath, destinationDir, createSubfolder, options)
-    await this.execCommand(plan.command)
-    return plan.destinationDir
+    const command = this.run(plan.command, { maxBuffer: 4 * 1024 * 1024, tempPaths: plan.tempPaths })
+    return { extractedTo: plan.destinationDir, task: commandTask(command, () => undefined, remoteFailure) }
   }
 
-  async checkExtract(archivePath: string, destinationDir: string, createSubfolder = false): Promise<ExtractCheckResult> {
+  startCheckExtract(archivePath: string, destinationDir: string, createSubfolder = false): RunningTask<ExtractCheckResult> {
     const plan = buildExtractCheckCommand(archivePath, destinationDir, createSubfolder)
-    const stdout = await this.execCommand(plan.command)
-    return parseExtractCheckOutput(stdout, plan)
+    const command = this.run(plan.command, { maxBuffer: 8 * 1024 * 1024 })
+    return commandTask(command, (stdout) => parseExtractCheckOutput(stdout, plan), remoteFailure)
   }
 
+  /**
+   * Remote `find` by name. Like the local search (which stops walking after a few seconds), it is
+   * an interactive search with a time budget: after `SEARCH_BUDGET_MS`, or when `signal` aborts
+   * (the panel stopped waiting), the remote find is stopped for real and the results found so far
+   * are returned as truncated, instead of the panel reporting nothing while find keeps running.
+   */
   async searchRecursive(
     rootPath: string,
     query: string,
-    maxResults = 100
+    maxResults = 100,
+    signal?: AbortSignal
   ): Promise<{ results: SearchResultEntry[]; truncated: boolean }> {
     const cleanQuery = query.trim().replace(/[*?[\]]/g, '')
     if (!cleanQuery) return { results: [], truncated: false }
@@ -1012,13 +1036,11 @@ export class SshSftpTransport implements RemoteTransport {
       `| head -n ${limit + 1}`
     ].join(' ')
 
-    const stdout = await this.execCommand(cmd).catch(() => '')
-    const lines = stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && l !== root)
+    if (signal?.aborted) return { results: [], truncated: false }
+    const found = await collectLinesWithBudget(this.run(cmd), SEARCH_BUDGET_MS, signal)
+    const lines = found.lines.filter((l) => l !== root)
 
-    const truncated = lines.length > limit
+    const truncated = lines.length > limit || found.cutOff
     const slice = truncated ? lines.slice(0, limit) : lines
 
     const results: SearchResultEntry[] = []
@@ -1056,8 +1078,17 @@ export class SshSftpTransport implements RemoteTransport {
     return this.streamCommand(cmd, onChunk, onClose)
   }
 
+  /**
+   * Closes the connection. Remote commands that are still running (an archive job, a search) are
+   * stopped first: closing the connection alone would leave them running on the host.
+   */
   destroy(): void {
     this._alive = false
-    this.destroyFn()
+    const running = [...this.running]
+    if (!running.length) {
+      this.destroyFn()
+      return
+    }
+    void Promise.allSettled(running.map((r) => r.cancel())).finally(() => this.destroyFn())
   }
 }

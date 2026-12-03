@@ -51,7 +51,11 @@ export interface FilePaneProps {
   onTransferSelected: (entries: FileEntry[]) => void
   onDropFromOtherPane: (entries: FileEntry[]) => void
   onDropExternalFiles?: (files: FileList) => void
-  onRecursiveSearch: (query: string) => Promise<{ results: SearchResultEntry[]; truncated: boolean }>
+  /** `signal` aborts when the search is superseded (new query, other folder) or the pane goes away. */
+  onRecursiveSearch: (
+    query: string,
+    signal: AbortSignal
+  ) => Promise<{ results: SearchResultEntry[]; truncated: boolean }>
   onOpenSearchResult: (result: SearchResultEntry) => void
   canTransfer: boolean
   disconnectedAction?: { label: string; onClick: () => void; hint: string; secondaryLabel?: string; onSecondaryClick?: () => void }
@@ -123,10 +127,11 @@ export function FilePane(props: FilePaneProps) {
       return
     }
     let cancelled = false
+    const controller = new AbortController()
     const timer = setTimeout(() => {
       setRecursiveLoading(true)
       void props
-        .onRecursiveSearch(q)
+        .onRecursiveSearch(q, controller.signal)
         .then((res) => {
           if (cancelled) return
           setRecursiveResults(res.results)
@@ -142,6 +147,8 @@ export function FilePane(props: FilePaneProps) {
     return () => {
       cancelled = true
       clearTimeout(timer)
+      // Stops the superseded search in the worker (and its remote find) instead of letting it run on.
+      controller.abort()
     }
   }, [recursiveMode, search, props.path])
 

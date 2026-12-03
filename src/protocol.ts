@@ -1,11 +1,11 @@
 import type {
   ArchiveFormat,
+  ArchiveJobState,
   BookmarkEntry,
   CompressCheckResult,
   ConflictDiffResult,
   ConnectionStatus,
   EditorFilePayload,
-  ExtractCheckResult,
   ExtractMode,
   FileEntry,
   HostProfile,
@@ -139,6 +139,9 @@ declare module 'orca' {
     }
 
     // Archive / Extract (server-side or local)
+    // Archive jobs: compress, extract and the extract check start a job and answer at once with its
+    // id; `archive.wait` reports how it ended. They have no time limit and can be cancelled.
+    /** Starts compressing; the result comes from `archive.wait`. Invalid input is rejected at once. */
     'fs.compress': {
       input: {
         side: Side
@@ -150,7 +153,7 @@ declare module 'orca' {
         replace?: boolean
         hostId?: string
       }
-      output: { archivePath: string }
+      output: { jobId: string; archivePath: string }
     }
     /** Resolves the archive name and reports whether it already exists (no changes on disk). */
     'fs.compressCheck': {
@@ -164,6 +167,7 @@ declare module 'orca' {
       }
       output: CompressCheckResult
     }
+    /** Starts extracting; the result comes from `archive.wait`. */
     'fs.extract': {
       input: {
         side: Side
@@ -176,9 +180,12 @@ declare module 'orca' {
         mode?: ExtractMode
         hostId?: string
       }
-      output: { extractedTo: string }
+      output: { jobId: string; extractedTo: string }
     }
-    /** Lists the archive and reports which entries already exist in the target (no changes on disk). */
+    /**
+     * Starts listing the archive to find the entries that already exist in the target (no changes
+     * on disk); `archive.wait` answers with `check` when it is done.
+     */
     'fs.extractCheck': {
       input: {
         side: Side
@@ -187,7 +194,21 @@ declare module 'orca' {
         createSubfolder?: boolean
         hostId?: string
       }
-      output: ExtractCheckResult
+      output: { jobId: string }
+    }
+    /**
+     * Waits for an archive job: answers with its final state as soon as it ends, or `running`
+     * after at most 20 s (then wait again). Keep one wait open while the job runs: when the panel
+     * closes, the aborted wait cancels the job.
+     */
+    'archive.wait': {
+      input: { jobId: string }
+      output: ArchiveJobState
+    }
+    /** Stops a running archive job (and every process it started); `archive.wait` then reports it. */
+    'archive.cancel': {
+      input: { jobId: string }
+      output: { found: boolean }
     }
 
     // Quick text editor

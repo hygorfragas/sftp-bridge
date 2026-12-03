@@ -100,16 +100,16 @@ function createMemoryTransport(
     async unlink(remotePath) {
       files.delete(remotePath)
     },
-    async compress() {
-      return ''
+    startCompress() {
+      throw new Error('not used by these tests')
     },
     async checkCompress() {
       throw new Error('not used by these tests')
     },
-    async extract() {
-      return ''
+    startExtract() {
+      throw new Error('not used by these tests')
     },
-    async checkExtract() {
+    startCheckExtract() {
       throw new Error('not used by these tests')
     },
     async searchRecursive() {

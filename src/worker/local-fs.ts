@@ -1,8 +1,7 @@
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { promisify } from 'node:util'
 import {
   detectArchiveType,
   formatModeRwx,
@@ -32,23 +31,8 @@ import {
   resolveArchiveName,
   suggestFreeArchiveName
 } from './archive-commands.ts'
+import { commandTask, type RunningTask, startLocalCommand } from './running-command.ts'
 import type { TailHandle } from './transport-types.ts'
-
-const execFileAsync = promisify(execFile)
-
-/**
- * Runs an archive shell script locally. On failure the error carries the script's stderr (like the
- * remote transports do), not Node's "Command failed: <whole script>" text.
- */
-async function runLocalShell(command: string, maxBuffer = 1024 * 1024): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync('/bin/sh', ['-c', command], { timeout: 120_000, maxBuffer })
-    return stdout
-  } catch (err) {
-    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim()
-    throw new Error(stderr || t('worker.archive.commandFailed'))
-  }
-}
 
 export function getLocalHome(): string {
   return homedir()
@@ -201,16 +185,20 @@ export async function writeLocalText(filePath: string, content: string): Promise
   return { mtimeMs: st.mtimeMs, size: st.size }
 }
 
-export async function compressLocal(
+/**
+ * Starts compressing (no time limit; see `startLocalCommand`). Invalid input throws right away;
+ * the archive path is known before the archiver runs.
+ */
+export function startCompressLocal(
   cwd: string,
   names: string[],
   archiveName: string,
   format: ArchiveFormat,
   replace = false
-): Promise<string> {
+): { archivePath: string; task: RunningTask<void> } {
   const plan = buildCompressCommand(resolve(cwd), names, archiveName, format, { replace })
-  await runLocalShell(plan.command)
-  return plan.outputPath
+  const command = startLocalCommand(plan.command, { tempPaths: plan.tempPaths })
+  return { archivePath: plan.outputPath, task: commandTask(command, () => undefined) }
 }
 
 async function localPathExists(p: string): Promise<boolean> {
@@ -238,25 +226,30 @@ export async function checkCompressLocal(
   return { archivePath: outputPath, archiveName: finalName, exists, suggestedName }
 }
 
-export async function extractLocal(
+/** Starts extracting (no time limit); the target folder is known before the extractor runs. */
+export function startExtractLocal(
   archivePath: string,
   destinationDir: string,
   createSubfolder = false,
   options: { mode?: ExtractMode; subfolderName?: string } = {}
-): Promise<string> {
+): { extractedTo: string; task: RunningTask<void> } {
   const plan = buildExtractCommand(resolve(archivePath), resolve(destinationDir), createSubfolder, options)
-  await runLocalShell(plan.command)
-  return plan.destinationDir
+  const command = startLocalCommand(plan.command, { tempPaths: plan.tempPaths })
+  return { extractedTo: plan.destinationDir, task: commandTask(command, () => undefined) }
 }
 
-/** Lists the archive and reports which entries already exist in the extraction target. */
-export async function checkExtractLocal(
+/**
+ * Lists the archive and reports which entries already exist in the extraction target. Listing a
+ * large compressed archive reads all of it, so this is a cancellable task without a time limit.
+ */
+export function startCheckExtractLocal(
   archivePath: string,
   destinationDir: string,
   createSubfolder = false
-): Promise<ExtractCheckResult> {
+): RunningTask<ExtractCheckResult> {
   const plan = buildExtractCheckCommand(resolve(archivePath), resolve(destinationDir), createSubfolder)
-  return parseExtractCheckOutput(await runLocalShell(plan.command, 8 * 1024 * 1024), plan)
+  const command = startLocalCommand(plan.command, { maxBuffer: 8 * 1024 * 1024 })
+  return commandTask(command, (stdout) => parseExtractCheckOutput(stdout, plan))
 }
 
 export async function readLocalBytes(filePath: string, maxBytes: number): Promise<Buffer> {
