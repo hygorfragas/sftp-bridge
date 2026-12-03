@@ -1,4 +1,5 @@
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -13,7 +14,6 @@ import {
   isLogFilename,
   isMarkdownFile,
   isPreviewableImage,
-  looksBinary,
   posixBasename,
   posixDirname,
   posixJoin,
@@ -28,6 +28,7 @@ import type {
   SearchResultEntry
 } from '../shared/types.ts'
 import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
+import { decodeEditorText } from './editor-text.ts'
 import { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS, type TailHandle } from './transport-types.ts'
 
 export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
@@ -35,6 +36,18 @@ export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
 const S_IFMT = 0o170000
 const S_IFDIR = 0o040000
 const S_IFLNK = 0o120000
+/** SFTP v3 FXF_WRITE | FXF_CREAT | FXF_EXCL: create a new file, failing if the name exists. */
+const OPEN_WRITE_CREATE_EXCL = 0x00000002 | 0x00000008 | 0x00000020
+/** SFTP v3 SSH_FX_NO_SUCH_FILE, which ssh2 puts in an error's `code`. */
+const SFTP_NO_SUCH_FILE = 2
+
+interface SftpAttrs {
+  size: number
+  mtime: number
+  mode: number
+  uid?: number
+  gid?: number
+}
 
 function isDirMode(mode: number): boolean {
   return (mode & S_IFMT) === S_IFDIR
@@ -53,14 +66,25 @@ interface SftpLike {
   once(event: string, listener: (...args: unknown[]) => void): unknown
   realpath(path: string, cb: (err: Error | undefined, absPath: string) => void): void
   readdir(path: string, cb: (err: Error | undefined, list: Array<{ filename: string; longname?: string; attrs: { size: number; mtime: number; mode: number; uid?: number } }>) => void): void
-  stat(path: string, cb: (err: Error | undefined, stats: { size: number; mtime: number; mode: number }) => void): void
-  lstat(path: string, cb: (err: Error | undefined, stats: { size: number; mtime: number; mode: number }) => void): void
+  stat(path: string, cb: (err: Error | undefined, stats: SftpAttrs) => void): void
+  lstat(path: string, cb: (err: Error | undefined, stats: SftpAttrs) => void): void
+  setstat(path: string, attrs: { mode?: number; uid?: number; gid?: number }, cb: (err?: Error) => void): void
   mkdir(path: string, cb: (err?: Error) => void): void
   rmdir(path: string, cb: (err?: Error) => void): void
   unlink(path: string, cb: (err?: Error) => void): void
   rename(srcPath: string, destPath: string, cb: (err?: Error) => void): void
   chmod(path: string, mode: number | string, cb: (err?: Error) => void): void
   open(path: string, flags: number | string, cb: (err: Error | undefined, handle: Buffer) => void): void
+  open(
+    path: string,
+    flags: number | string,
+    attrs: { mode?: number },
+    cb: (err: Error | undefined, handle: Buffer) => void
+  ): void
+  /** posix-rename@openssh.com; throws synchronously when the server does not offer it. */
+  ext_openssh_rename?(srcPath: string, destPath: string, cb: (err?: Error) => void): void
+  /** fsync@openssh.com; throws synchronously when the server does not offer it. */
+  ext_openssh_fsync?(handle: Buffer, cb: (err?: Error) => void): void
   read(handle: Buffer, buf: Buffer, offset: number, length: number, position: number, cb: (err: Error | undefined, bytesRead: number) => void): void
   write(handle: Buffer, buf: Buffer, offset: number, length: number, position: number, cb: (err?: Error) => void): void
   close(handle: Buffer, cb: (err?: Error) => void): void
@@ -901,15 +925,12 @@ export class SshSftpTransport implements RemoteTransport {
     }
 
     const full = await this.readBytes(remotePath, maxBytes)
-    if (!forceText && looksBinary(full)) {
-      throw new Error(t('worker.error.binaryFile'))
-    }
     return {
       side: 'remote',
       hostId: this.hostId,
       path: remotePath,
       name: posixBasename(remotePath),
-      content: full.toString('utf8'),
+      ...decodeEditorText(full, forceText),
       size: full.length,
       mtimeMs: st.mtimeMs,
       encoding: 'utf-8'
@@ -918,20 +939,186 @@ export class SshSftpTransport implements RemoteTransport {
 
   async writeText(remotePath: string, content: string): Promise<{ mtimeMs: number; size: number }> {
     const buf = Buffer.from(content, 'utf8')
+    await this.replaceFile(remotePath, buf)
+    const st = await this.stat(remotePath).catch(() => ({ mtimeMs: Date.now(), size: buf.length }))
+    return { mtimeMs: st.mtimeMs, size: buf.length }
+  }
+
+  /**
+   * Replaces an existing file's content without ever leaving it truncated: writes a temporary file
+   * in the same folder (same permission bits and, where possible, owner), then renames it over the
+   * original, atomically via posix-rename@openssh.com where offered. A symlink is followed, so the
+   * link stays and its target gets the content. Writes in place only where a replacement is
+   * impossible without changing the file: a new file, no write access to the folder, or an owner
+   * the temporary file cannot take over.
+   */
+  private async replaceFile(remotePath: string, data: Buffer): Promise<void> {
+    let target = remotePath
+    let original: SftpAttrs
+    try {
+      original = await this.rawStat(remotePath, true)
+      if (isLinkMode(original.mode)) {
+        target = await this.realpath(remotePath)
+        original = await this.rawStat(target, false)
+      }
+    } catch (err) {
+      if ((err as { code?: unknown }).code !== SFTP_NO_SUCH_FILE) throw err
+      await this.writeInPlace(remotePath, data)
+      return
+    }
+
+    const mode = original.mode & 0o7777
+    const dir = posixDirname(target)
+    const base = posixBasename(target)
+    const tag = randomBytes(6).toString('hex')
+    const tmp = posixJoin(dir, `.${base}.${tag}.sftp-bridge.tmp`)
+
+    let handle: Buffer
+    try {
+      handle = await new Promise<Buffer>((res, rej) => {
+        this.sftp.open(tmp, OPEN_WRITE_CREATE_EXCL, { mode }, (err, h) => (err ? rej(err) : res(h)))
+      })
+    } catch {
+      await this.writeInPlace(target, data)
+      return
+    }
+
+    const discardTmp = () => this.unlink(tmp).catch(() => undefined)
+    try {
+      await this.writeAll(handle, data)
+      await this.fsyncIfSupported(handle)
+    } catch (err) {
+      await this.closeHandle(handle).catch(() => undefined)
+      await discardTmp()
+      throw err
+    }
+
+    let ownerKept = true
+    try {
+      await this.closeHandle(handle)
+      await this.setstat(tmp, { mode })
+      const written = await this.rawStat(tmp, true)
+      if (
+        typeof original.uid === 'number' &&
+        typeof original.gid === 'number' &&
+        (written.uid !== original.uid || written.gid !== original.gid)
+      ) {
+        ownerKept = await this.setstat(tmp, { uid: original.uid, gid: original.gid }).then(
+          () => true,
+          () => false
+        )
+      }
+    } catch (err) {
+      await discardTmp()
+      throw err
+    }
+    if (!ownerKept) {
+      await discardTmp()
+      await this.writeInPlace(target, data)
+      return
+    }
+
+    try {
+      if (await this.posixRename(tmp, target)) return
+    } catch (err) {
+      await discardTmp()
+      throw err
+    }
+
+    // Without posix-rename, an SFTP v3 RENAME may refuse to overwrite. Try it, and otherwise move the
+    // original aside first, so one of the two copies exists under its own name at every moment.
+    try {
+      await this.plainRename(tmp, target)
+      return
+    } catch {
+      // destination exists on a server that does not overwrite
+    }
+    const backup = posixJoin(dir, `.${base}.${tag}.sftp-bridge.bak`)
+    try {
+      await this.plainRename(target, backup)
+    } catch (err) {
+      await discardTmp()
+      throw err
+    }
+    try {
+      await this.plainRename(tmp, target)
+    } catch (err) {
+      await this.plainRename(backup, target).catch(() => undefined)
+      await discardTmp()
+      throw err
+    }
+    await this.unlink(backup).catch(() => undefined)
+  }
+
+  /** Truncates and rewrites the file in place: used only where `replaceFile` cannot replace it. */
+  private async writeInPlace(remotePath: string, data: Buffer): Promise<void> {
     const handle = await this.openHandle(remotePath, SFTP_OPEN_FLAGS.WRITE_CREATE_TRUNC)
     try {
-      const chunkSize = 64 * 1024
-      let offset = 0
-      while (offset < buf.length) {
-        const len = Math.min(chunkSize, buf.length - offset)
-        await this.writeChunk(handle, buf, offset, len, offset)
-        offset += len
-      }
+      await this.writeAll(handle, data)
     } finally {
       await this.closeHandle(handle).catch(() => undefined)
     }
-    const st = await this.stat(remotePath).catch(() => ({ mtimeMs: Date.now(), size: buf.length }))
-    return { mtimeMs: st.mtimeMs, size: buf.length }
+  }
+
+  private async writeAll(handle: Buffer, data: Buffer): Promise<void> {
+    const chunkSize = 64 * 1024
+    let offset = 0
+    while (offset < data.length) {
+      const len = Math.min(chunkSize, data.length - offset)
+      await this.writeChunk(handle, data, offset, len, offset)
+      offset += len
+    }
+  }
+
+  private rawStat(remotePath: string, noFollow: boolean): Promise<SftpAttrs> {
+    return new Promise((res, rej) => {
+      const cb = (err: Error | undefined, attrs: SftpAttrs) => (err ? rej(err) : res(attrs))
+      if (noFollow) this.sftp.lstat(remotePath, cb)
+      else this.sftp.stat(remotePath, cb)
+    })
+  }
+
+  private setstat(remotePath: string, attrs: { mode?: number; uid?: number; gid?: number }): Promise<void> {
+    return new Promise((res, rej) => {
+      this.sftp.setstat(remotePath, attrs, (err) => (err ? rej(err) : res()))
+    })
+  }
+
+  private plainRename(srcPath: string, destPath: string): Promise<void> {
+    return new Promise((res, rej) => {
+      this.sftp.rename(srcPath, destPath, (err) => (err ? rej(err) : res()))
+    })
+  }
+
+  /** Resolves false when the server does not offer posix-rename@openssh.com. */
+  private posixRename(srcPath: string, destPath: string): Promise<boolean> {
+    return new Promise((res, rej) => {
+      const ext = this.sftp.ext_openssh_rename
+      if (typeof ext !== 'function') {
+        res(false)
+        return
+      }
+      try {
+        ext.call(this.sftp, srcPath, destPath, (err) => (err ? rej(err) : res(true)))
+      } catch {
+        res(false)
+      }
+    })
+  }
+
+  private fsyncIfSupported(handle: Buffer): Promise<void> {
+    return new Promise((res, rej) => {
+      const ext = this.sftp.ext_openssh_fsync
+      if (typeof ext !== 'function') {
+        res()
+        return
+      }
+      try {
+        ext.call(this.sftp, handle, (err) => (err ? rej(err) : res()))
+      } catch {
+        res()
+      }
+    })
   }
 
   async compress(cwd: string, names: string[], archiveName: string, format: ArchiveFormat): Promise<string> {

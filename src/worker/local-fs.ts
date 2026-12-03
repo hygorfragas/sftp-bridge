@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import type { Stats } from 'node:fs'
+import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -10,8 +12,7 @@ import {
   isEditableTextFile,
   isLogFilename,
   isMarkdownFile,
-  isPreviewableImage,
-  looksBinary
+  isPreviewableImage
 } from '../shared/file-utils.ts'
 import { t } from '../shared/i18n/index.ts'
 import type {
@@ -22,6 +23,7 @@ import type {
   SearchResultEntry
 } from '../shared/types.ts'
 import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
+import { decodeEditorText } from './editor-text.ts'
 import type { TailHandle } from './transport-types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -155,14 +157,11 @@ export async function readLocalText(
     )
   }
   const buf = await readFile(resolved)
-  if (!forceText && looksBinary(buf)) {
-    throw new Error(t('worker.error.binaryFile'))
-  }
   return {
     side: 'local',
     path: resolved,
     name: basename(resolved),
-    content: buf.toString('utf8'),
+    ...decodeEditorText(buf, forceText),
     size: buf.length,
     mtimeMs: st.mtimeMs,
     encoding: 'utf-8'
@@ -172,9 +171,75 @@ export async function readLocalText(
 export async function writeLocalText(filePath: string, content: string): Promise<{ mtimeMs: number; size: number }> {
   const resolved = resolve(filePath)
   const buf = Buffer.from(content, 'utf8')
-  await writeFile(resolved, buf)
+  await replaceLocalFile(resolved, buf)
   const st = await stat(resolved)
   return { mtimeMs: st.mtimeMs, size: st.size }
+}
+
+/**
+ * Replaces an existing file's content without ever leaving it truncated: writes a temporary file
+ * in the same folder (same permission bits and, where possible, owner), flushes it, then renames it
+ * over the original. A symlink is followed, so the link stays and its target gets the content.
+ * Falls back to writing in place only where a replacement is impossible without changing the file:
+ * no write access to the folder, or an owner the temporary file cannot take over.
+ */
+async function replaceLocalFile(filePath: string, data: Buffer): Promise<void> {
+  let target = filePath
+  let original: Stats
+  try {
+    target = await realpath(filePath)
+    original = await stat(target)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    await writeFile(filePath, data)
+    return
+  }
+
+  const mode = original.mode & 0o7777
+  const tmp = join(dirname(target), `.${basename(target)}.${randomBytes(6).toString('hex')}.sftp-bridge.tmp`)
+  let fh: Awaited<ReturnType<typeof open>>
+  try {
+    fh = await open(tmp, 'wx', mode)
+  } catch {
+    await writeFile(target, data)
+    return
+  }
+
+  let ownerKept = true
+  try {
+    await fh.writeFile(data)
+    await fh.chmod(mode)
+    const tmpStat = await fh.stat()
+    if (tmpStat.uid !== original.uid || tmpStat.gid !== original.gid) {
+      ownerKept = await fh.chown(original.uid, original.gid).then(
+        () => true,
+        () => false
+      )
+    }
+    await fh.sync()
+  } catch (err) {
+    await fh.close().catch(() => undefined)
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+  try {
+    await fh.close()
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+
+  if (!ownerKept) {
+    await rm(tmp, { force: true })
+    await writeFile(target, data)
+    return
+  }
+  try {
+    await rename(tmp, target)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
 }
 
 export async function compressLocal(

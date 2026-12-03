@@ -5,6 +5,7 @@ import '../protocol.ts'
 import { setLocale, t } from '../shared/i18n/index.ts'
 import { computeLineDiff } from '../shared/diff.ts'
 import {
+  applyLineEnding,
   getImageMimeType,
   looksBinary,
   posixBasename,
@@ -1043,7 +1044,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return transport.readText(path, maxBytes, forceText)
   })
 
-  handle('editor.write', async ({ side, path, content, hostId }) => {
+  handle('editor.write', async ({ side, path, content: editorContent, hostId, lineEnding }) => {
+    const content = lineEnding ? applyLineEnding(editorContent, lineEnding) : editorContent
     if (side === 'local') {
       return writeLocalText(path, content)
     }
