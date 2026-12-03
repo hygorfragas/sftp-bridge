@@ -1,4 +1,4 @@
-import type { ArchiveType } from './types.ts'
+import type { ArchiveType, LineEnding } from './types.ts'
 
 const EDITABLE_EXTENSIONS = new Set([
   '.txt',
@@ -262,6 +262,15 @@ export function posixBasename(p: string): string {
   return idx < 0 ? cleaned : cleaned.slice(idx + 1)
 }
 
+/**
+ * True when `name` is usable as a single path segment: not empty, not `.` or `..`, and free of
+ * `/` and NUL. Names coming from an SFTP server (readdir, find output) are untrusted; a hostile
+ * server could return `../../.ssh/authorized_keys` to make a download write outside its target.
+ */
+export function isSafeEntryName(name: string): boolean {
+  return name !== '' && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\0')
+}
+
 /** Check if a buffer looks like binary content (contains null bytes in first 8 KiB) */
 export function looksBinary(buf: Uint8Array): boolean {
   const limit = Math.min(buf.length, 8192)
@@ -269,6 +278,55 @@ export function looksBinary(buf: Uint8Array): boolean {
     if (buf[i] === 0) return true
   }
   return false
+}
+
+/**
+ * Decodes bytes as UTF-8 for the quick editor. `valid` is false when the bytes are not well-formed
+ * UTF-8 (for example Latin-1 / CP1252 text); `text` then holds a lossy decoding (U+FFFD for every
+ * invalid byte) that must never be written back. A UTF-8 BOM is kept as U+FEFF at the start of
+ * `text`, so writing the text back as UTF-8 keeps it.
+ */
+export function decodeUtf8(buf: Uint8Array): { text: string; valid: boolean } {
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf), valid: true }
+  } catch {
+    return { text: new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf), valid: false }
+  }
+}
+
+/** The line ending most lines of `text` use (LF when there are no line breaks). */
+export function detectLineEnding(text: string): LineEnding {
+  let crlf = 0
+  let lf = 0
+  let cr = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c === 13) {
+      if (text.charCodeAt(i + 1) === 10) {
+        crlf++
+        i++
+      } else {
+        cr++
+      }
+    } else if (c === 10) {
+      lf++
+    }
+  }
+  if (crlf > lf && crlf >= cr) return 'crlf'
+  if (cr > lf && cr > crlf) return 'cr'
+  return 'lf'
+}
+
+/** Converts every CRLF and lone CR to LF, as a browser textarea does with its value. */
+export function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n')
+}
+
+/** Writes `text` (any line endings) back with one line ending throughout. */
+export function applyLineEnding(text: string, lineEnding: LineEnding): string {
+  const normalized = normalizeLineEndings(text)
+  if (lineEnding === 'lf') return normalized
+  return normalized.replace(/\n/g, lineEnding === 'crlf' ? '\r\n' : '\r')
 }
 
 /** Suggests a non-conflicting name preserving extension (e.g. AGENTS.md -> AGENTS (1).md). */

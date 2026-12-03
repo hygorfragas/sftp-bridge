@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { AlreadyExistsError } from '../src/worker/no-overwrite.ts'
 import type { RemoteTransport } from '../src/worker/transport-types.ts'
 import { TransferManager } from '../src/worker/transfer-manager.ts'
 
@@ -10,10 +11,13 @@ function createMemoryTransport(
   delayMs = 5,
   hostId = 'test-host',
   hostName = 'Test Host'
-): RemoteTransport & { files: Map<string, Buffer> } {
+): RemoteTransport & { files: Map<string, Buffer>; holdReadsFrom(offset: number): () => void } {
   const files = new Map<string, Buffer>()
   const handles = new Map<string, string>()
   let nextHandle = 1
+  // Reads at or past `from` wait until the test opens the gate: makes "pause mid-transfer"
+  // deterministic instead of racing the transfer against the test's polling.
+  let gate: { from: number; opened: Promise<void> } | null = null
 
   const wait = () => new Promise<void>((r) => setTimeout(r, delayMs))
 
@@ -23,6 +27,14 @@ function createMemoryTransport(
     mode: 'ssh2-sftp',
     isAlive: true,
     files,
+    holdReadsFrom(offset: number) {
+      let open!: () => void
+      gate = { from: offset, opened: new Promise<void>((r) => (open = r)) }
+      return () => {
+        gate = null
+        open()
+      }
+    },
     async realpath(p) {
       return p
     },
@@ -44,7 +56,14 @@ function createMemoryTransport(
     async rename() {
       return ''
     },
-    async renameExact(oldPath, newPath) {
+    async renameNoOverwrite(oldPath, newPath) {
+      const buf = files.get(oldPath)
+      if (!buf) throw new Error(`ENOENT: ${oldPath}`)
+      if (files.has(newPath)) throw new AlreadyExistsError(newPath, newPath)
+      files.set(newPath, buf)
+      files.delete(oldPath)
+    },
+    async renameOverwrite(oldPath, newPath) {
       const buf = files.get(oldPath)
       if (!buf) throw new Error(`ENOENT: ${oldPath}`)
       files.set(newPath, buf)
@@ -77,6 +96,7 @@ function createMemoryTransport(
       return Buffer.from(key)
     },
     async readChunk(handle, buffer, offset, length, position) {
+      if (gate && position >= gate.from) await gate.opened
       await wait()
       const remotePath = handles.get(handle.toString())!
       const src = files.get(remotePath) || Buffer.alloc(0)
@@ -138,6 +158,7 @@ test('TransferManager pauses mid-download and resumes from exact byte offset', a
     const payload = Buffer.alloc(256 * 1024, 0x41)
     for (let i = 0; i < payload.length; i += 1024) payload[i] = i % 251
     transport.files.set('/remote/big.bin', payload)
+    const releaseReads = transport.holdReadsFrom(64 * 1024)
 
     const manager = new TransferManager(
       {
@@ -158,6 +179,7 @@ test('TransferManager pauses mid-download and resumes from exact byte offset', a
     // Wait until at least 1 chunk transferred, then pause
     await waitFor(() => (manager.getSnapshot().items[0]?.bytesTransferred || 0) >= 64 * 1024)
     manager.pause(txId)
+    releaseReads()
     await waitFor(() => manager.getSnapshot().items[0]?.status === 'paused')
 
     const pausedBytes = manager.getSnapshot().items[0].bytesTransferred
@@ -308,6 +330,7 @@ test('TransferManager streams Remote A -> Remote B in memory with pause/resume a
   const payload = Buffer.alloc(256 * 1024, 0x5a)
   for (let i = 0; i < payload.length; i += 2048) payload[i] = (i / 2048) % 251
   transportA.files.set('/srv/data/bundle.bin', payload)
+  const releaseSourceReads = transportA.holdReadsFrom(64 * 1024)
   transportB.files.set('/opt/dest/bundle.bin', Buffer.from('OLD-BETA-CONTENT'))
 
   const manager = new TransferManager(
@@ -345,6 +368,7 @@ test('TransferManager streams Remote A -> Remote B in memory with pause/resume a
   // Pause mid-stream and resume from exact byte offset
   await waitFor(() => (manager.getSnapshot().items[0]?.bytesTransferred || 0) >= 64 * 1024)
   manager.pause(txId)
+  releaseSourceReads()
   await waitFor(() => manager.getSnapshot().items[0]?.status === 'paused')
   const pausedAt = manager.getSnapshot().items[0].bytesTransferred
   assert.ok(pausedAt >= 64 * 1024 && pausedAt < payload.length)
