@@ -13,12 +13,14 @@ import {
   isLogFilename,
   isMarkdownFile,
   isPreviewableImage,
+  isSafeEntryName,
   looksBinary,
   posixBasename,
   posixDirname,
   posixJoin,
   shellQuotePosix
 } from '../shared/file-utils.ts'
+import { t } from '../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
   EditorFilePayload,
@@ -253,7 +255,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
     }
 
     const timeout = setTimeout(() => {
-      fail(new Error(`Tempo esgotado conectando via SSH em "${target}". Verifique se a VPN/host está acessível.`))
+      fail(new Error(t('worker.ssh.timeout', { target })))
     }, 18_000)
 
     proc.stderr.on('data', (chunk: Buffer) => {
@@ -270,7 +272,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
 
     proc.on('error', (err) => {
       clearTimeout(timeout)
-      fail(new Error(`Falha ao iniciar OpenSSH: ${err.message}`))
+      fail(new Error(t('worker.ssh.spawnFailed', { message: err.message })))
     })
 
     proc.on('close', (code) => {
@@ -281,7 +283,8 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
         // ignore
       }
       if (!settled) {
-        const msg = stderrText.trim() || `Conexão SSH encerrada (código ${code ?? 'desconhecido'}).`
+        const msg =
+          stderrText.trim() || t('worker.ssh.closedWithCode', { code: code ?? t('worker.ssh.unknownCode') })
         fail(new Error(msg))
       }
       for (const cb of closeListeners) cb()
@@ -300,7 +303,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
             { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 },
             (err, stdout, stderr) => {
               if (err) {
-                rej(new Error(stderr?.trim() || err.message || 'Erro ao executar comando remoto.'))
+                rej(new Error(stderr?.trim() || err.message || t('worker.ssh.commandFailed')))
                 return
               }
               res(stdout)
@@ -319,7 +322,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
         tailProc.stdout.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
         tailProc.stderr.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
         tailProc.on('error', (err) => onClose(err.message))
-        tailProc.on('close', (code) => onClose(code ? `Stream encerrado (${code})` : undefined))
+        tailProc.on('close', (code) => onClose(code ? t('worker.tail.streamClosed', { code }) : undefined))
         return {
           stop: () => {
             if (!tailProc.killed) tailProc.kill('SIGTERM')
@@ -379,7 +382,7 @@ async function createSsh2Session(
 
   if (profile.authMethod === 'password') {
     if (!secret) {
-      throw new Error(`Senha não configurada para "${profile.name}". Edite o host e salve a senha.`)
+      throw new Error(t('worker.ssh.passwordMissing', { name: profile.name }))
     }
     config.password = secret
     config.tryKeyboard = true
@@ -421,7 +424,7 @@ async function createSsh2Session(
 
     client.on('error', (err) => fail(err))
     client.on('close', () => {
-      if (!settled) fail(new Error('Conexão SSH encerrada antes de ficar pronta.'))
+      if (!settled) fail(new Error(t('worker.ssh.closedBeforeReady')))
       for (const cb of closeListeners) cb()
     })
 
@@ -451,7 +454,7 @@ async function createSsh2Session(
               })
               stream.on('close', (code: number | null) => {
                 if (code && code !== 0) {
-                  rej(new Error(stderr.trim() || `Comando remoto falhou com código ${code}.`))
+                  rej(new Error(stderr.trim() || t('worker.ssh.commandExitCode', { code })))
                 } else {
                   res(stdout)
                 }
@@ -479,7 +482,7 @@ async function createSsh2Session(
             stream.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
             stream.stderr.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
             stream.on('close', (code: number | null) =>
-              onClose(code ? `Stream encerrado (${code})` : undefined)
+              onClose(code ? t('worker.tail.streamClosed', { code }) : undefined)
             )
           })
           return {
@@ -610,7 +613,7 @@ export class SshSftpTransport implements RemoteTransport {
       }
     }
 
-    throw lastError || new Error(`Não foi possível abrir SFTP em "${profile.name}".`)
+    throw lastError || new Error(t('worker.ssh.openFailed', { name: profile.name }))
   }
 
   realpath(remotePath: string): Promise<string> {
@@ -653,7 +656,10 @@ export class SshSftpTransport implements RemoteTransport {
 
     const entries: FileEntry[] = []
     for (const item of rawList) {
-      if (item.filename === '.' || item.filename === '..') continue
+      // Server-supplied names are untrusted. Skip `.`/`..` and anything that is not a single path
+      // segment (`/`, NUL, empty): such a name cannot exist on a sane server, and joining it into a
+      // download target would escape the folder the user chose.
+      if (!isSafeEntryName(item.filename)) continue
       const fullPath = posixJoin(resolved, item.filename)
       const isSymlink = isLinkMode(item.attrs.mode)
       let isDirectory = isDirMode(item.attrs.mode)
@@ -699,7 +705,7 @@ export class SshSftpTransport implements RemoteTransport {
   async mkdir(parentPath: string, name: string): Promise<string> {
     const clean = name.trim()
     if (!clean || clean.includes('/') || clean === '.' || clean === '..') {
-      throw new Error('Nome de pasta inválido.')
+      throw new Error(t('worker.error.invalidFolderName'))
     }
     const target = posixJoin(parentPath, clean)
     await new Promise<void>((res, rej) => {
@@ -738,7 +744,7 @@ export class SshSftpTransport implements RemoteTransport {
   async createFile(parentPath: string, name: string, content = ''): Promise<string> {
     const clean = name.trim()
     if (!clean || clean.includes('/') || clean === '.' || clean === '..') {
-      throw new Error('Nome de arquivo inválido.')
+      throw new Error(t('worker.error.invalidFileName'))
     }
     const target = posixJoin(parentPath, clean)
     await this.writeText(target, content)
@@ -748,7 +754,7 @@ export class SshSftpTransport implements RemoteTransport {
   async rename(oldPath: string, newName: string): Promise<string> {
     const clean = newName.trim()
     if (!clean || clean.includes('/') || clean === '.' || clean === '..') {
-      throw new Error('Novo nome inválido.')
+      throw new Error(t('worker.error.invalidNewName'))
     }
     const newPath = posixJoin(posixDirname(oldPath), clean)
     await this.renameExact(oldPath, newPath)
@@ -785,7 +791,7 @@ export class SshSftpTransport implements RemoteTransport {
   private async deleteSingleRecursive(targetPath: string): Promise<void> {
     const clean = targetPath.replace(/\/+$/, '') || '/'
     if (clean === '/') {
-      throw new Error('Operação bloqueada por segurança: não é permitido excluir "/".')
+      throw new Error(t('worker.error.deleteRootBlocked'))
     }
 
     const st = await new Promise<{ mode: number }>((res, rej) => {
@@ -819,7 +825,7 @@ export class SshSftpTransport implements RemoteTransport {
 
   async chmod(remotePath: string, modeStr: string): Promise<void> {
     if (!/^[0-7]{3,4}$/.test(modeStr.trim())) {
-      throw new Error('Permissão inválida. Use formato octal como 644 ou 755.')
+      throw new Error(t('worker.error.invalidMode'))
     }
     const mode = Number.parseInt(modeStr.trim(), 8)
     await new Promise<void>((res, rej) => {
@@ -862,10 +868,10 @@ export class SshSftpTransport implements RemoteTransport {
 
   async readBytes(remotePath: string, maxBytes: number): Promise<Buffer> {
     const st = await this.stat(remotePath)
-    if (st.isDirectory) throw new Error('O caminho selecionado é uma pasta.')
+    if (st.isDirectory) throw new Error(t('worker.error.pathIsFolder'))
     if (st.size > maxBytes) {
       throw new Error(
-        `Arquivo muito grande (${Math.ceil(st.size / 1024)} KB > limite de ${Math.ceil(maxBytes / 1024)} KB).`
+        t('worker.error.fileTooLarge', { size: Math.ceil(st.size / 1024), limit: Math.ceil(maxBytes / 1024) })
       )
     }
 
@@ -888,16 +894,19 @@ export class SshSftpTransport implements RemoteTransport {
 
   async readText(remotePath: string, maxBytes: number, forceText = false): Promise<EditorFilePayload> {
     const st = await this.stat(remotePath)
-    if (st.isDirectory) throw new Error('Não é possível abrir uma pasta no editor.')
+    if (st.isDirectory) throw new Error(t('worker.error.folderInEditor'))
     if (st.size > maxBytes) {
       throw new Error(
-        `Arquivo muito grande para o editor rápido (${Math.ceil(st.size / 1024)} KB > limite de ${Math.ceil(maxBytes / 1024)} KB).`
+        t('worker.error.fileTooLargeForEditor', {
+          size: Math.ceil(st.size / 1024),
+          limit: Math.ceil(maxBytes / 1024)
+        })
       )
     }
 
     const full = await this.readBytes(remotePath, maxBytes)
     if (!forceText && looksBinary(full)) {
-      throw new Error('Este arquivo parece ser binário. Use "Abrir como texto" se quiser forçar a visualização.')
+      throw new Error(t('worker.error.binaryFile'))
     }
     return {
       side: 'remote',
@@ -971,6 +980,8 @@ export class SshSftpTransport implements RemoteTransport {
     const results: SearchResultEntry[] = []
     for (const fullPath of slice) {
       const name = posixBasename(fullPath)
+      // `find` output comes from the server; drop lines that do not end in a usable file name.
+      if (!isSafeEntryName(name)) continue
       const rel = fullPath.startsWith(`${root}/`) ? fullPath.slice(root.length + 1) : fullPath
       let isDirectory = false
       try {

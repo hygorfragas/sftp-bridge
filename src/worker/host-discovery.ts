@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { t } from '../shared/i18n/index.ts'
 import type { HostProfile, SaveHostInput } from '../shared/types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -207,7 +208,12 @@ export function mergeDiscoveredHosts(params: {
       id: `orca-ssh:${h.id}`,
       name: h.name,
       kind: 'orca-ssh',
-      sourceLabel: orcaStatus === 'connected' ? 'Orca SSH · Conectado' : orcaStatus === 'connecting' ? 'Orca SSH · Conectando' : 'Orca SSH',
+      sourceLabel:
+        orcaStatus === 'connected'
+          ? t('worker.hosts.orcaSshConnected')
+          : orcaStatus === 'connecting'
+            ? t('worker.hosts.orcaSshConnecting')
+            : 'Orca SSH',
       connected: orcaStatus === 'connected',
       orcaStatus,
       sshAlias: binding?.sshAlias || cfg?.alias || h.name,
@@ -264,10 +270,10 @@ export function mergeDiscoveredHosts(params: {
       name: h.name,
       kind: 'orca-env',
       sourceLabel: linkedSsh
-        ? 'Orca Remoto · Túnel SSH'
+        ? t('worker.hosts.orcaRemoteTunnel')
         : vpnHost
-          ? `Orca Remoto · VPN (${vpnHost})`
-          : 'Orca Remoto',
+          ? t('worker.hosts.orcaRemoteVpn', { host: vpnHost })
+          : t('worker.hosts.orcaRemote'),
       connected: envOrcaStatus === 'connected',
       orcaStatus: envOrcaStatus,
       sshAlias: resolvedAlias,
@@ -294,7 +300,9 @@ export function mergeDiscoveredHosts(params: {
       id: `ssh-config:${cfg.alias}`,
       name: cfg.alias,
       kind: 'ssh-config',
-      sourceLabel: cfg.hostname ? `SSH Config (${cfg.hostname})` : 'SSH Config',
+      sourceLabel: cfg.hostname
+        ? t('worker.hosts.sshConfigWithHost', { host: cfg.hostname })
+        : t('worker.hosts.sshConfig'),
       sshAlias: cfg.alias,
       hostname: cfg.hostname || cfg.alias,
       port: cfg.port || 22,
@@ -311,7 +319,7 @@ export function mergeDiscoveredHosts(params: {
       id: b.id,
       name: b.name,
       kind: 'manual',
-      sourceLabel: `Manual (${b.username}@${b.hostname})`,
+      sourceLabel: t('worker.hosts.manual', { user: b.username, host: b.hostname }),
       sshAlias: b.sshAlias,
       hostname: b.hostname,
       port: b.port || 22,
