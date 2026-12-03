@@ -1,3 +1,4 @@
+import './helpers/isolated-home.ts'
 import { generateKeyPairSync } from 'node:crypto'
 import { chmod, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
