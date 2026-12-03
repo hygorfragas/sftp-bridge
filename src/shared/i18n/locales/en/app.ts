@@ -24,6 +24,7 @@ export default {
   'app.finder.uploading': 'Uploading from Finder: {name}...',
   'app.finder.uploaded_one': '{count} file uploaded from Finder to {dir}',
   'app.finder.uploaded_other': '{count} files uploaded from Finder to {dir}',
+  'app.finder.diffUnavailable': "Files dropped from outside Orca can't be compared before the upload.",
 
   'app.workspace.localSynced': 'Local pane synced with {workspace}',
   'app.workspace.fallbackName': 'workspace',
@@ -54,6 +55,8 @@ export default {
   'app.pane.readyHint': 'Ready to open the SFTP bridge to {host} ({source}).',
   'app.pane.manageHosts': 'Manage hosts',
   'app.pane.manageConnections': 'Manage connections',
+  'app.pane.listingChanged': '{endpoint} no longer shows the files this action was meant for. Nothing was changed.',
+  'app.pane.listingNotReady': '{endpoint} has not loaded a folder yet. Try again once it has.',
   'app.pane.noEndpointHint': 'Pick a server in the title above or set up a new SSH/SFTP connection.',
   'app.pane.newConnection': 'New connection',
 
