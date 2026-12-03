@@ -1,36 +1,39 @@
-# SFTP Bridge — Plugin para Orca IDE
+# SFTP Bridge — Plugin for Orca IDE
 
-[Abrir na Orca (Catálogo da Comunidade)](https://orca.dev/plugins/hygorfragas.sftp-bridge?catalog=community) · [Repositório](https://github.com/hygorfragas/sftp-bridge) · Desenvolvido por **[Hygor Fragas](https://github.com/hygorfragas)**
+**English** · [Português (Brasil)](./README.pt-BR.md)
+
+[Open in Orca (Community Catalog)](https://orca.dev/plugins/hygorfragas.sftp-bridge?catalog=community) · [Repository](https://github.com/hygorfragas/sftp-bridge) · Developed by **[Hygor Fragas](https://github.com/hygorfragas)**
 
 ![SFTP Bridge Cover](./assets/cover.png)
 
-Ponte SFTP integrada à sidebar da **Orca IDE** com suporte unificado para:
-- **Hosts SSH** configurados na Orca (`orca host list`) e no `~/.ssh/config` (herdando `ProxyJump`, `IdentityFile`, `ssh-agent` e rotas de VPN)
-- **Servidores Orca Remotos** (`ssh-tunnel` vinculados automaticamente + servidores pareados via IP de VPN com detecção inteligente e vínculo em 1 clique)
-- **Conexões SSH manuais** (chave privada ou usuário/senha salvos no keyring criptografado do SO via `secrets:own`)
+SFTP bridge built into the **Orca IDE** sidebar with unified support for:
+- **SSH hosts** configured in Orca (`orca host list`) and in `~/.ssh/config` (inheriting `ProxyJump`, `IdentityFile`, `ssh-agent` and VPN routes)
+- **Remote Orca Servers** (`ssh-tunnel` linked automatically, plus servers paired via VPN IP with smart detection and one-click linking)
+- **Manual SSH connections** (private key or user/password stored in the OS's encrypted keyring via `secrets:own`)
 
-## Recursos
+## Features
 
-- **Local ⇄ Remoto e Remoto A ⇄ Remoto B (multi-sessão):**
-  - Abre por padrão em **`Local × Remoto`**, mas ao passar o mouse no cabeçalho de qualquer painel (`LOCAL ⌄` ou `REMOTO ⌄`), você pode trocar a origem para qualquer outro servidor e transferir arquivos diretamente **entre dois servidores remotos** (SSH, Servidor Orca Remoto via VPN/Túnel ou manual, em qualquer direção).
-  - Transferências **Remoto ⇄ Remoto** fazem streaming direto em memória (blocos de 64 KB) sem arquivos temporários no disco local, mantendo **pause/resume exato**, **Diff visual** e **backup `.bak`**.
-- **Sincronização automática com a Orca + Gerenciador de Conexões:**
-  - Hosts e Servidores Orca Remotos já conectados na Orca ficam automaticamente prontos (🟢) no SFTP Bridge, com sincronização em segundo plano (detecta novos hosts, reconexões e desconexões automaticamente).
-  - Gerenciador dedicado de **Conexões e Hosts SFTP (`🖥️`)** e **Central Rápida (`⚡` / Status Bar)** com barra superior sempre fixa, status real ao vivo (🟢 conectado · 🟡 reconectando · 🔴 desconectado) e indicadores `Esq`/`Dir` dos hosts em uso.
-- **Responsividade inteligente (Abas ↔ Menu ↔ Dividido):**
-  - **Modo Dividido (`>= 520px`, estilo Electerm):** painéis lado a lado com divisor redimensionável, **Navegação Sincronizada (`🔗 Sync`)**, drag-and-drop entre painéis, **arrastar direto do Finder do macOS** para upload e botão/gaveta de transferências em destaque.
-  - **Modo Abas (`< 520px` ou manual):** `Local` | `Remoto` | `Transferências` com badge/ponto vermelho dinâmico; abaixo de `310px` as abas viram um menu dropdown compacto.
-- **Persistência completa de sessão:** lembra os endpoints dos dois painéis, pastas Local e Remota por host, layout, divisor e estado do `Sync` ao sair e voltar ao painel.
-- **Segurança máxima contra sobrescrita:** detecção automática de conflitos em uploads, downloads e transferências remoto-a-remoto com **destaque explícito do servidor de destino** (mesmo quando os caminhos são idênticos), **Diff visual linha a linha**, opção **Criar backup `.bak` antes de substituir**, **Renomear e manter ambos** ou **Pular conflitantes**.
+- **Local ⇄ Remote and Remote A ⇄ Remote B (multi-session):**
+  - Opens in **`Local × Remote`** by default; hover over the header of either pane (`LOCAL ⌄` or `REMOTE ⌄`) to switch its source to any other server and transfer files directly **between two remote servers** (SSH, Remote Orca Server via VPN/tunnel or manual, in either direction).
+  - **Remote ⇄ Remote** transfers stream directly in memory (64 KB blocks) without temporary files on the local disk, while keeping **exact pause/resume**, **visual diff** and **`.bak` backup**.
+- **Automatic sync with Orca + Connections Manager:**
+  - Hosts and Remote Orca Servers already connected in Orca are automatically ready (🟢) in SFTP Bridge, with background sync (detects new hosts, reconnects and disconnects automatically).
+  - Dedicated **SFTP Connections & Hosts manager (`🖥️`)** and **Quick Hub (`⚡` / status bar)** with an always-pinned top bar, live status (🟢 connected · 🟡 reconnecting · 🔴 disconnected) and `Left`/`Right` indicators for the hosts in use.
+- **Smart responsive layout (Tabs ↔ Menu ↔ Split):**
+  - **Split mode (`>= 520px`, Electerm style):** side-by-side panes with a resizable divider, **synchronized navigation (`🔗 Sync`)**, drag and drop between panes, **drag straight from the macOS Finder** to upload, and a prominent transfers button/drawer.
+  - **Tabs mode (`< 520px` or manual):** `Local` | `Remote` | `Transfers` with a dynamic badge/red dot; below `310px` the tabs turn into a compact dropdown menu.
+- **Full session persistence:** remembers both panes' endpoints, the local and per-host remote folders, layout, divider and `Sync` state when you leave and return to the panel.
+- **Maximum overwrite safety:** automatic conflict detection for uploads, downloads and remote-to-remote transfers with the **destination server explicitly highlighted** (even when the paths are identical), **line-by-line visual diff**, and the options **Create a `.bak` backup before replacing**, **Rename and keep both** or **Skip conflicting files**.
 
 ![Remote-to-Remote Conflict & Diff Preview](./assets/screenshot-remote-diff.png)
-- **Fila de Transferências completa:** pausar, iniciar/retomar do byte exato (`.orca-sftp.part`), parar/cancelar, prioridade (`Alta`, `Normal`, `Baixa`), reordenação (`Topo`, `Subir`, `Descer`), velocidade, ETA e item na Status Bar da Orca.
-- **Busca recursiva em subpastas (`Subpastas`):** localiza arquivos em diretórios profundos tanto no Local quanto no Remoto (`find`) e abre direto no editor ou preview.
-- **Visualizador de Logs ao Vivo (`tail -f`):** acompanhe logs remotos ou locais em streaming com filtro em tempo real, pausa de scroll e quebra de linha.
-- **Editor rápido + Preview de Markdown e Imagens:** edite `.md`, `.txt`, `.srt`, `.json`, `.yml`, `.env` e código direto no painel (`⌘S` / `⌘F`), alterne **Editar ↔ Preview** em arquivos Markdown e visualize imagens (`.png`, `.jpg`, `.svg`, `.webp`, `.gif`) com zoom sem precisar baixar.
-- **Menu de contexto (botão direito):** enviar/baixar (normal ou prioritário), editar, visualizar imagem, `tail -f`, compactar (`.zip` / `.tar.gz` no servidor ou local), descompactar (`.zip`, `.tar.gz`, `.tgz`, `.tar`, `.tar.bz2`, `.tar.xz`, `.gz`, `.7z`, `.rar`), nova pasta, novo arquivo, renomear, copiar caminho, `chmod` e excluir com confirmação.
+- **Complete transfer queue:** pause, start/resume from the exact byte (`.orca-sftp.part`), stop/cancel, priority (high, normal, low), reordering (top, up, down), speed, ETA and an item in Orca's status bar.
+- **Recursive search in subfolders:** finds files in deep directories both locally and remotely (`find`) and opens them straight in the editor or preview.
+- **Live log viewer (`tail -f`):** follow remote or local logs as they stream, with a real-time filter, scroll pause and line wrapping.
+- **Quick editor + Markdown and image preview:** edit `.md`, `.txt`, `.srt`, `.json`, `.yml`, `.env` and code right in the panel (`⌘S` / `⌘F`), toggle **Edit ↔ Preview** for Markdown files, and view images (`.png`, `.jpg`, `.svg`, `.webp`, `.gif`) with zoom without downloading them.
+- **Context menu (right click):** upload/download (normal or priority), edit, view image, `tail -f`, compress (`.zip` / `.tar.gz` on the server or locally), extract (`.zip`, `.tar.gz`, `.tgz`, `.tar`, `.tar.bz2`, `.tar.xz`, `.gz`, `.7z`, `.rar`; compressing and extracting run without a time limit and can be cancelled), new folder, new file, rename, copy path, `chmod` and delete with confirmation.
+- **Languages:** the panel, messages and notifications follow Orca's interface language — English, Português (Brasil), Español and Deutsch; any other language falls back to English. Command and setting names in Orca's settings stay in English, since Orca does not translate plugin manifests.
 
-## Desenvolvimento e Validação
+## Development and validation
 
 ```bash
 npm install
@@ -41,6 +44,8 @@ orca plugin validate ./plugin --json
 orca plugin inspect ./plugin --json
 ```
 
-## Licença
+Translations live in `src/shared/i18n/locales/<locale>/`; English (`en`) is the source catalog, and every other locale must define the same keys and placeholders (checked by the type checker and `tests/i18n.test.ts`). To add a language, copy the `en` folder, translate it and register the locale in `src/shared/i18n/index.ts`.
 
-MIT — consulte [LICENSE](./LICENSE).
+## License
+
+MIT — see [LICENSE](./LICENSE).

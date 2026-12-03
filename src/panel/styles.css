@@ -626,6 +626,26 @@ textarea {
   max-height: 210px;
   overflow-y: auto;
 }
+/* Archive entries that already exist (extract conflict dialog) */
+.archive-conflict-list {
+  margin: 0;
+  padding: 6px 10px;
+  list-style: none;
+  max-height: 180px;
+  overflow-y: auto;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 5%, var(--card));
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.archive-conflict-list li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .conflict-item {
   border-radius: var(--radius);
   border: 1px solid var(--border);
@@ -1607,13 +1627,66 @@ textarea {
   padding-top: 4px;
 }
 
-/* Toast */
-.toast {
+/* Toast and running archive jobs, stacked at the bottom */
+.bottom-stack {
   position: fixed;
   bottom: 14px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: 90%;
+}
+.archive-job {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 5px 6px 5px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--popover);
+  color: var(--popover-fg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+  /* A quick job (most extract checks) finishes before the bar shows up */
+  animation: archive-job-in 0.15s ease 0.4s both;
+}
+.archive-job-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.archive-job-spinner {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--primary) 30%, transparent);
+  border-top-color: var(--primary);
+  animation: archive-job-spin 0.8s linear infinite;
+}
+.archive-job .btn {
+  flex: none;
+}
+@keyframes archive-job-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes archive-job-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.toast {
   padding: 7px 12px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
@@ -1621,7 +1694,7 @@ textarea {
   color: var(--popover-fg);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
   font-size: 12px;
-  max-width: 90%;
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
