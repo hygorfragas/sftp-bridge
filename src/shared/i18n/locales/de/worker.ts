@@ -89,6 +89,7 @@ export default {
   'worker.ssh.commandFailed': 'Fehler beim Ausführen des Remote-Befehls.',
   'worker.ssh.passwordMissing': 'Kein Passwort für „{name}“ hinterlegt. Bearbeite den Host und speichere das Passwort.',
   'worker.ssh.closedBeforeReady': 'Die SSH-Verbindung wurde beendet, bevor sie bereit war.',
+  'worker.ssh.connectionClosed': 'Die Verbindung zu „{name}“ wurde beendet.',
   'worker.ssh.commandExitCode': 'Remote-Befehl mit Code {code} fehlgeschlagen.',
   'worker.ssh.openFailed': 'SFTP auf „{name}“ konnte nicht geöffnet werden.',
 

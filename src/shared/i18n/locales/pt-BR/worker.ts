@@ -90,6 +90,7 @@ export default {
   'worker.ssh.commandFailed': 'Erro ao executar comando remoto.',
   'worker.ssh.passwordMissing': 'Senha não configurada para "{name}". Edite o host e salve a senha.',
   'worker.ssh.closedBeforeReady': 'Conexão SSH encerrada antes de ficar pronta.',
+  'worker.ssh.connectionClosed': 'A conexão com "{name}" foi encerrada.',
   'worker.ssh.commandExitCode': 'Comando remoto falhou com código {code}.',
   'worker.ssh.openFailed': 'Não foi possível abrir SFTP em "{name}".',
 

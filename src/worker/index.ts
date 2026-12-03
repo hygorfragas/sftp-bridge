@@ -440,6 +440,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       .catch(() => undefined)
   }
 
+  /** Connects in flight per host; concurrent callers share one instead of each opening a session. */
+  const pendingConnects = new Map<string, Promise<RemoteTransport>>()
+
   async function getOrConnectTransport(hostId: string, forceReconnect = false): Promise<RemoteTransport> {
     if (forceReconnect) {
       const old = transports.get(hostId)
@@ -452,22 +455,36 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (existing && existing.isAlive) return existing
     }
 
-    const profile = await getHostProfile(hostId)
-    if (profile.needsSshBinding) {
-      const err = new Error(t('worker.error.needsSshBinding', { name: profile.name })) as Error & {
-        code?: string
+    // A connect that is already running yields a fresh session, which also satisfies a reconnect.
+    const inFlight = pendingConnects.get(hostId)
+    if (inFlight) return inFlight
+
+    const attempt = (async () => {
+      const profile = await getHostProfile(hostId)
+      if (profile.needsSshBinding) {
+        const err = new Error(t('worker.error.needsSshBinding', { name: profile.name })) as Error & {
+          code?: string
+        }
+        err.code = 'invalid_params'
+        throw err
       }
-      err.code = 'invalid_params'
-      throw err
+
+      const secret = profile.hasSecret
+        ? await orca.secrets.get(`${SECRET_PREFIX}${profile.id}`).catch(() => null)
+        : null
+
+      const transport = await SshSftpTransport.connect(profile, secret)
+      const previous = transports.get(hostId)
+      if (previous && previous !== transport) previous.destroy()
+      transports.set(hostId, transport)
+      return transport
+    })()
+    pendingConnects.set(hostId, attempt)
+    try {
+      return await attempt
+    } finally {
+      if (pendingConnects.get(hostId) === attempt) pendingConnects.delete(hostId)
     }
-
-    const secret = profile.hasSecret
-      ? await orca.secrets.get(`${SECRET_PREFIX}${profile.id}`).catch(() => null)
-      : null
-
-    const transport = await SshSftpTransport.connect(profile, secret)
-    transports.set(hostId, transport)
-    return transport
   }
 
   async function resolveActiveTransport(hostId?: string): Promise<RemoteTransport> {

@@ -67,6 +67,23 @@ interface SftpLike {
   end(): void
 }
 
+/** SftpLike methods that send a request and answer through their last argument, a callback. */
+const SFTP_REQUEST_METHODS = [
+  'realpath',
+  'readdir',
+  'stat',
+  'lstat',
+  'mkdir',
+  'rmdir',
+  'unlink',
+  'rename',
+  'chmod',
+  'open',
+  'read',
+  'write',
+  'close'
+] as const
+
 interface OpenSshTarget {
   target: string
   extraArgs: string[]
@@ -259,6 +276,17 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
 
     proc.stderr.on('data', (chunk: Buffer) => {
       stderrText += chunk.toString('utf8')
+    })
+
+    // Writing to ssh after it died fails with EPIPE; without a listener that error kills the worker.
+    proc.stdin.on('error', (err) => {
+      if (!settled) {
+        clearTimeout(timeout)
+        fail(err)
+        return
+      }
+      // The session is unusable; make sure 'close' follows so the transport rejects its requests.
+      if (!proc.killed) proc.kill()
     })
 
     proc.stdout.on('data', (chunk: Buffer) => {
@@ -529,6 +557,9 @@ export class SshSftpTransport implements RemoteTransport {
   readonly hostName: string
   readonly mode: 'openssh-sftp' | 'ssh2-sftp'
   private _alive = true
+  private closed = false
+  /** Rejecters of the SFTP requests that have been sent and not answered yet. */
+  private readonly pendingRequests = new Set<(err: Error) => void>()
   private readonly sftp: SftpLike
   private readonly execCommand: (cmd: string) => Promise<string>
   private readonly streamCommand: (
@@ -555,13 +586,70 @@ export class SshSftpTransport implements RemoteTransport {
     this.hostId = params.hostId
     this.hostName = params.hostName
     this.mode = params.mode
-    this.sftp = params.sftp
+    this.sftp = this.guardRequests(params.sftp)
     this.execCommand = params.execCommand
     this.streamCommand = params.streamCommand
     this.destroyFn = params.destroy
-    params.onClose(() => {
-      this._alive = false
-    })
+    params.onClose(() => this.markClosed())
+    params.sftp.once('end', () => this.markClosed())
+    params.sftp.once('close', () => this.markClosed())
+  }
+
+  /**
+   * Once the session is closed, an SFTP request is never answered: OpenSSH mode drops it because
+   * ssh's stdin is gone, and after destroy() ssh2 still reports it as sent. Wrap every request so
+   * that closing the session rejects all pending ones and later ones fail at once, instead of
+   * leaving callers such as transfers (and their queue slots) waiting forever.
+   */
+  private guardRequests(raw: SftpLike): SftpLike {
+    const guarded: Record<string, unknown> = {
+      on: raw.on.bind(raw),
+      once: raw.once.bind(raw),
+      end: raw.end.bind(raw)
+    }
+    for (const name of SFTP_REQUEST_METHODS) {
+      const original = raw[name] as (...args: unknown[]) => void
+      guarded[name] = (...args: unknown[]) => {
+        const callback = args[args.length - 1] as (err?: Error, ...rest: unknown[]) => void
+        if (this.closed) {
+          const err = this.closedError()
+          process.nextTick(() => callback(err))
+          return
+        }
+        let settled = false
+        const reject = (err: Error) => {
+          if (settled) return
+          settled = true
+          this.pendingRequests.delete(reject)
+          callback(err)
+        }
+        this.pendingRequests.add(reject)
+        args[args.length - 1] = (...result: unknown[]) => {
+          if (settled) return
+          settled = true
+          this.pendingRequests.delete(reject)
+          callback(...(result as [Error | undefined, ...unknown[]]))
+        }
+        try {
+          original.apply(raw, args)
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)))
+        }
+      }
+    }
+    return guarded as unknown as SftpLike
+  }
+
+  private closedError(): Error {
+    return new Error(t('worker.ssh.connectionClosed', { name: this.hostName }))
+  }
+
+  private markClosed(): void {
+    this._alive = false
+    if (this.closed) return
+    this.closed = true
+    const err = this.closedError()
+    for (const reject of [...this.pendingRequests]) reject(err)
   }
 
   get isAlive(): boolean {
@@ -1009,7 +1097,7 @@ export class SshSftpTransport implements RemoteTransport {
   }
 
   destroy(): void {
-    this._alive = false
+    this.markClosed()
     this.destroyFn()
   }
 }
