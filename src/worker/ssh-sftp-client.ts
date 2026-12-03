@@ -263,13 +263,10 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
     })
 
     // Writing to ssh after it died fails with EPIPE; without a listener that error kills the worker.
-    proc.stdin.on('error', (err) => {
-      if (!settled) {
-        clearTimeout(timeout)
-        fail(err)
-        return
-      }
-      // The session is unusable; make sure 'close' follows so the transport rejects its requests.
+    // The EPIPE itself says nothing about why ssh ended: make sure 'close' follows and decide there.
+    // Before the session is ready, 'close' reports ssh's stderr (for example a rejected host key);
+    // afterwards, the transport rejects its pending requests.
+    proc.stdin.on('error', () => {
       if (!proc.killed) proc.kill()
     })
 
