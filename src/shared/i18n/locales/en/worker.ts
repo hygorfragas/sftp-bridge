@@ -113,5 +113,6 @@ export default {
   'worker.archive.targetExists': '"{name}" already exists and was left unchanged.',
   'worker.archive.targetIsFolder': '"{name}" is a folder and cannot be replaced.',
   'worker.archive.invalidFolderName': 'Invalid folder name: "{name}"',
-  'worker.archive.commandFailed': 'The archive command failed.'
+  'worker.archive.commandFailed': 'The archive command failed.',
+  'worker.archive.keptWithErrors': 'Existing files were left unchanged; tar reported the problems above.'
 }

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
@@ -55,9 +55,10 @@ test('buildExtractCommand picks the keep/overwrite flag per tool and keeps the s
   assert.equal(tgzOver.destinationDir, '/data')
   assert.ok(tgzOver.command.includes("tar -xzf '/data/site.tar.gz' -C '/data'"))
   const tgzKeep = buildExtractCommand('/data/site.tar.gz', '/data', false, { mode: 'keep' })
-  assert.ok(tgzKeep.command.includes('sftpb_keep=--skip-old-files'), 'GNU tar skips silently')
-  assert.ok(tgzKeep.command.includes('sftpb_keep=-k'), 'bsdtar/busybox use -k')
-  assert.ok(tgzKeep.command.includes(`tar "$sftpb_keep" -xzf '/data/site.tar.gz' -C '/data'`))
+  assert.ok(tgzKeep.command.includes(`tar --skip-old-files -xzf '/data/site.tar.gz' -C '/data'`), 'GNU tar skips silently')
+  assert.ok(tgzKeep.command.includes(`xargs -0 -r tar -k -xzf '/data/site.tar.gz' -C '/data'`), 'busybox: only new entries')
+  assert.ok(tgzKeep.command.includes(`tar -tzf '/data/site.tar.gz' > "$sftpb_list"`), 'busybox lists with the same compression')
+  assert.ok(tgzKeep.command.includes(`  tar -k -xzf '/data/site.tar.gz' -C '/data'\nfi`), 'bsdtar keeps silently with -k')
   assert.ok(buildExtractCommand('/d/a.tar.bz2', '/d', false, { mode: 'keep' }).command.includes('-xjf'))
   assert.ok(buildExtractCommand('/d/a.tar.xz', '/d', false, { mode: 'keep' }).command.includes('-xJf'))
 
@@ -265,5 +266,76 @@ test('zip without unzip: python3 lists the archive and "keep" leaves existing fi
     assert.equal(await readFile(join(work, 'pkg', 'new.txt'), 'utf8'), 'new')
     execFileSync('/bin/sh', ['-c', buildExtractCommand(join(work, 'a.zip'), work, false, { mode: 'overwrite' }).command], { env })
     assert.equal(await readFile(join(work, 'pkg', 'keep.txt'), 'utf8'), 'archived')
+  })
+})
+
+/** Real busybox applets under their own names, as on Alpine; null when busybox is not installed. */
+async function busyboxBin(dir: string): Promise<string | null> {
+  let busybox: string
+  try {
+    busybox = execFileSync('/bin/sh', ['-c', 'command -v busybox'], { encoding: 'utf8' }).trim()
+  } catch {
+    return null
+  }
+  if (!busybox) return null
+  const bin = join(dir, 'busybox-bin')
+  await mkdir(bin)
+  for (const applet of ['tar', 'xargs', 'sed', 'tr', 'grep', 'mkdir', 'rm', 'gzip']) {
+    await symlink(busybox, join(bin, applet))
+  }
+  return bin
+}
+
+test('keep existing with busybox tar: skips existing files silently, literal glob names, honest failure', async () => {
+  await withTempDir(async (dir) => {
+    const bin = await busyboxBin(dir)
+    if (!bin) {
+      console.log('busybox not installed: busybox keep-existing test skipped')
+      return
+    }
+    const work = join(dir, 'work')
+    await mkdir(join(work, 'pkg'), { recursive: true })
+    const archive = join(dir, 'a.tar.gz')
+    const script = [
+      'import io, sys, tarfile',
+      "t = tarfile.open(sys.argv[1], 'w:gz')",
+      'def add(name, data=None):',
+      '    i = tarfile.TarInfo(name)',
+      '    if data is None:',
+      '        i.type = tarfile.DIRTYPE; i.mode = 0o750; t.addfile(i)',
+      '    else:',
+      "        i.size = len(data); t.addfile(i, io.BytesIO(data))",
+      "add('./pkg/'); add('./pkg/keep.txt', b'archived'); add('./pkg/fresh.txt', b'fresh')",
+      "add('./pkg/a*b.txt', b'archived'); add('./pkg/axb.txt', b'axb')",
+      "add('newdir/'); add('newdir/x.txt', b'x'); add('newdir/empty/')",
+      't.close()'
+    ].join('\n')
+    execFileSync('python3', ['-I', '-c', script, archive])
+    await writeFile(join(work, 'pkg', 'keep.txt'), 'local')
+    await writeFile(join(work, 'pkg', 'a*b.txt'), 'local')
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` }
+    const run = (archivePath: string) =>
+      execFileSync('/bin/sh', ['-c', buildExtractCommand(archivePath, work, false, { mode: 'keep' }).command], {
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+
+    run(archive) // must exit 0: everything that was asked for worked
+    assert.equal(await readFile(join(work, 'pkg', 'keep.txt'), 'utf8'), 'local')
+    assert.equal(await readFile(join(work, 'pkg', 'a*b.txt'), 'utf8'), 'local', '"*" in a name is not a wildcard')
+    assert.equal(await readFile(join(work, 'pkg', 'axb.txt'), 'utf8'), 'axb')
+    assert.equal(await readFile(join(work, 'pkg', 'fresh.txt'), 'utf8'), 'fresh')
+    assert.equal(await readFile(join(work, 'newdir', 'x.txt'), 'utf8'), 'x')
+    assert.equal(execFileSync('stat', ['-c', '%a', join(work, 'newdir', 'empty')], { encoding: 'utf8' }).trim(), '750')
+    run(archive) // everything exists now: nothing to extract, still a success
+    assert.equal(await readFile(join(work, 'pkg', 'keep.txt'), 'utf8'), 'local')
+    assert.deepEqual((await readdir(work)).filter((n) => n.startsWith('.')), [], 'no temp files left')
+
+    // An unreadable archive fails, and the message says existing files were left alone.
+    await writeFile(join(dir, 'broken.tar.gz'), 'not an archive')
+    assert.throws(() => run(join(dir, 'broken.tar.gz')), /left unchanged/)
+    assert.equal(await readFile(join(work, 'pkg', 'keep.txt'), 'utf8'), 'local')
+    assert.deepEqual((await readdir(work)).filter((n) => n.startsWith('.')), [])
   })
 })

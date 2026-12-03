@@ -107,5 +107,6 @@ export default {
   'worker.archive.targetExists': '„{name}“ existiert bereits und wurde nicht verändert.',
   'worker.archive.targetIsFolder': '„{name}“ ist ein Ordner und kann nicht ersetzt werden.',
   'worker.archive.invalidFolderName': 'Ungültiger Ordnername: „{name}“',
-  'worker.archive.commandFailed': 'Der Archivbefehl ist fehlgeschlagen.'
+  'worker.archive.commandFailed': 'Der Archivbefehl ist fehlgeschlagen.',
+  'worker.archive.keptWithErrors': 'Vorhandene Dateien blieben unverändert; tar hat die Probleme oben gemeldet.'
 } satisfies Record<keyof typeof en, string>

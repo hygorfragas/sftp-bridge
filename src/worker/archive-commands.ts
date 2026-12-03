@@ -245,15 +245,47 @@ export function buildExtractCommand(
   const quotedTarget = shellQuotePosix(targetDir)
   const sevenZipFlags = keep ? '-aos -y' : '-y'
 
-  const tarExtract = (flags: string): string =>
-    keep
-      ? // GNU tar's -k reports every existing file as an error; --skip-old-files skips silently.
-        // bsdtar (macOS) and busybox only know -k, which keeps existing files there.
-        [
-          `if tar --version 2>/dev/null | grep 'GNU tar' >/dev/null 2>&1; then sftpb_keep=--skip-old-files; else sftpb_keep=-k; fi`,
-          `tar "$sftpb_keep" ${flags} ${quotedArchive} -C ${quotedTarget}`
-        ].join('\n')
-      : `tar ${flags} ${quotedArchive} -C ${quotedTarget}`
+  const nonce = options.nonce || newNonce()
+
+  const tarExtract = (flags: string): string => {
+    const plain = `tar ${flags} ${quotedArchive} -C ${quotedTarget}`
+    if (!keep) return plain
+    const keptNote = stderrLine(t('worker.archive.keptWithErrors'))
+    const listFile = posixJoin(targetDir, `.${stripArchiveExtension(filename).slice(0, 100)}.${nonce}.list`)
+    return [
+      // GNU tar: -k reports every existing file as an error; --skip-old-files skips silently.
+      `if tar --version 2>/dev/null | grep 'GNU tar' >/dev/null 2>&1; then`,
+      `  tar --skip-old-files ${flags} ${quotedArchive} -C ${quotedTarget}`,
+      `elif { tar --version; tar --help; } 2>&1 | grep -i busybox >/dev/null 2>&1; then`,
+      // busybox tar: -k keeps existing files but exits with "File exists", and -X/--exclude are
+      // optional build features. So extract only the entries that do not exist yet, named as
+      // positional members (glob characters escaped, as busybox matches them with fnmatch).
+      // A new folder is named once; its contents come with it. -k stays as a safety net.
+      `  sftpb_list=${shellQuotePosix(listFile)}`,
+      `  (set -C; : > "$sftpb_list") || exit 1`,
+      cleanupTrap('sftpb_list').replace(/^/gm, '  '),
+      `  if tar ${flags.replace('x', 't')} ${quotedArchive} > "$sftpb_list" 2>/dev/null; then`,
+      `    sftpb_t=${quotedTarget}; sftpb_d=`,
+      `    while IFS= read -r p || [ -n "$p" ]; do`,
+      `      q=$p`,
+      `      while :; do case "$q" in /*) q=\${q#/} ;; */) q=\${q%/} ;; *) break ;; esac; done`,
+      `      case "/$q/" in */../*) continue ;; esac`,
+      `      [ -n "$q" ] || continue`,
+      `      if [ -n "$sftpb_d" ]; then case "$q" in "$sftpb_d"/*) continue ;; esac; fi`,
+      `      if [ -e "$sftpb_t/$q" ] || [ -L "$sftpb_t/$q" ]; then continue; fi`,
+      `      case "$p" in */) sftpb_d=$q ;; esac`,
+      `      printf '%s\\n' "$p"`,
+      `    done < "$sftpb_list" | sed 's/[][*?\\\\]/\\\\&/g' | tr '\\n' '\\000' | xargs -0 -r tar -k ${flags} ${quotedArchive} -C ${quotedTarget} || { ${keptNote}; exit 1; }`,
+      `  else`,
+      // The archive could not be listed: plain -k, and say that existing files were kept.
+      `    tar -k ${flags} ${quotedArchive} -C ${quotedTarget} || { ${keptNote}; exit 1; }`,
+      `  fi`,
+      `else`,
+      // bsdtar (macOS) and others: -k keeps existing files silently.
+      `  tar -k ${flags} ${quotedArchive} -C ${quotedTarget}`,
+      `fi`
+    ].join('\n')
+  }
 
   let extractCmd: string
   switch (archiveType) {
@@ -278,7 +310,6 @@ export function buildExtractCommand(
     case 'gz': {
       const outName = stripArchiveExtension(filename)
       const outFile = posixJoin(targetDir, outName)
-      const nonce = options.nonce || newNonce()
       const tempFile = posixJoin(targetDir, `.${outName.slice(0, 100)}.${nonce}.part`)
       extractCmd = [
         `sftpb_out=${shellQuotePosix(outFile)}`,

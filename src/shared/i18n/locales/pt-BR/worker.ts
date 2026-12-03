@@ -108,5 +108,6 @@ export default {
   'worker.archive.targetExists': '"{name}" já existe e não foi alterado.',
   'worker.archive.targetIsFolder': '"{name}" é uma pasta e não pode ser substituída.',
   'worker.archive.invalidFolderName': 'Nome de pasta inválido: "{name}"',
-  'worker.archive.commandFailed': 'O comando de compactação/descompactação falhou.'
+  'worker.archive.commandFailed': 'O comando de compactação/descompactação falhou.',
+  'worker.archive.keptWithErrors': 'Os arquivos existentes não foram alterados; o tar relatou os problemas acima.'
 } satisfies Record<keyof typeof en, string>
