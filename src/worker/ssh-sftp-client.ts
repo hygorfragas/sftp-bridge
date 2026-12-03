@@ -2,10 +2,13 @@ import { type ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { Client as Ssh2Client, type ConnectConfig, type SFTPWrapper } from 'ssh2'
+import { Client as Ssh2Client, type ConnectConfig, type ServerHostKeyAlgorithm, type SFTPWrapper } from 'ssh2'
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore internal ssh2 SFTP protocol module (pure JS)
 import { SFTP as SftpProtocol } from 'ssh2/lib/protocol/SFTP.js'
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore internal ssh2 constants (pure JS): the host key algorithms ssh2 offers by default
+import { DEFAULT_SERVER_HOST_KEY } from 'ssh2/lib/protocol/constants.js'
 import {
   detectArchiveType,
   formatModeRwx,
@@ -13,12 +16,14 @@ import {
   isLogFilename,
   isMarkdownFile,
   isPreviewableImage,
+  isSafeEntryName,
   looksBinary,
   posixBasename,
   posixDirname,
   posixJoin,
   shellQuotePosix
 } from '../shared/file-utils.ts'
+import { t } from '../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
   EditorFilePayload,
@@ -27,6 +32,14 @@ import type {
   SearchResultEntry
 } from '../shared/types.ts'
 import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
+import { HostKeyVerificationError, hostKeyDecision, prepareHostKeyCheck } from './known-hosts.ts'
+import {
+  effectiveHostKeyPolicy,
+  type HostKeyPolicy,
+  localUserName,
+  resolveSshConfig,
+  type StrictHostKeyChecking
+} from './ssh-config.ts'
 import { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS, type TailHandle } from './transport-types.ts'
 
 export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
@@ -71,13 +84,35 @@ interface OpenSshTarget {
   extraArgs: string[]
 }
 
+/**
+ * Thrown when the user's `StrictHostKeyChecking yes` refuses a host that is not in known_hosts.
+ * Another candidate (e.g. the ~/.ssh/config alias instead of a VPN IP) may still be known, so the
+ * caller tries the remaining candidates but reports this error if none of them connects.
+ */
+export class UnknownHostKeyError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'UnknownHostKeyError'
+  }
+}
+
+/**
+ * The `ssh` command a user runs once in a terminal to check and record the host key. With
+ * `StrictHostKeyChecking yes` a plain `ssh <host>` refuses unknown hosts as well, so the command
+ * asks for this one connection; OpenSSH then shows the fingerprint and records the key on "yes".
+ */
+function terminalSshCommand(target: string, port?: number): string {
+  const portArg = port && port !== 22 ? ` -p ${port}` : ''
+  return `ssh -o StrictHostKeyChecking=ask${portArg} ${target}`
+}
+
 function makeBaseOpenSshArgs(timeoutSec = 10): string[] {
+  // No StrictHostKeyChecking here: command-line options override ~/.ssh/config, so the setting
+  // is only added after reading the user's effective one (see applyHostKeyPolicy).
   return [
     '-T',
     '-o',
     'BatchMode=yes',
-    '-o',
-    'StrictHostKeyChecking=accept-new',
     '-o',
     `ConnectTimeout=${timeoutSec}`,
     '-o',
@@ -106,13 +141,42 @@ function buildDirectOpenSshTarget(
 }
 
 /**
+ * The one SSH identity used for every connection attempt to a host, so the plugin never guesses
+ * account names (unsolicited logins as `root` or other users can trip fail2ban or alerts).
+ */
+interface SshIdentity {
+  /** The profile's username, else the user OpenSSH would log in as for the host. */
+  user: string | undefined
+  /** `StrictHostKeyChecking` of the host's primary entry (its alias, else its hostname). */
+  primaryStrict: StrictHostKeyChecking | undefined
+}
+
+async function resolveSshIdentity(profile: HostProfile): Promise<SshIdentity> {
+  let primary
+  if (profile.sshAlias) {
+    // The alias is how the user defined the host in ~/.ssh/config (User, Port, Match, ...).
+    primary = await resolveSshConfig(makeBaseOpenSshArgs(), profile.sshAlias)
+  } else {
+    const host = profile.hostname || profile.orcaVpnHost || profile.name
+    const args = profile.port && profile.port !== 22 ? ['-p', String(profile.port)] : []
+    if (profile.username) args.push('-l', profile.username)
+    primary = await resolveSshConfig(args, host)
+  }
+  return {
+    // `ssh -G` already falls back to the local account name; without ssh, do the same.
+    user: profile.username || primary?.user || localUserName(),
+    primaryStrict: primary?.strictHostKeyChecking
+  }
+}
+
+/**
  * Builds ordered OpenSSH targets for a HostProfile:
  * - For Orca Remote Servers with a live VPN IP (`orcaVpnHost`), tries the live VPN IP FIRST
  *   (avoiding stale MagicDNS `.ts.net` entries in ~/.ssh/config), while keeping user/port/identityFile.
  * - Falls back to the ~/.ssh/config alias (which handles ProxyJump / custom Match rules).
- * - When no username is known for a VPN server, tries `root` and the local OS username automatically.
+ * - Direct targets always log in as the resolved user; no other account names are tried.
  */
-function buildOpenSshCandidates(profile: HostProfile): OpenSshTarget[] {
+function buildOpenSshCandidates(profile: HostProfile, user: string | undefined): OpenSshTarget[] {
   const candidates: OpenSshTarget[] = []
   const seen = new Set<string>()
   const pushUnique = (t: OpenSshTarget) => {
@@ -123,28 +187,9 @@ function buildOpenSshCandidates(profile: HostProfile): OpenSshTarget[] {
     }
   }
 
-  const localUser = process.env.USER || process.env.USERNAME
-
   // 1. Live VPN IP directly from Orca's connected environment endpoint (highest reliability behind VPN)
   if (profile.orcaVpnHost) {
-    if (profile.username) {
-      pushUnique(
-        buildDirectOpenSshTarget(
-          profile.orcaVpnHost,
-          profile.username,
-          profile.port,
-          profile.identityFile,
-          8
-        )
-      )
-    } else {
-      pushUnique(buildDirectOpenSshTarget(profile.orcaVpnHost, 'root', profile.port, profile.identityFile, 8))
-      if (localUser && localUser !== 'root') {
-        pushUnique(
-          buildDirectOpenSshTarget(profile.orcaVpnHost, localUser, profile.port, profile.identityFile, 8)
-        )
-      }
-    }
+    pushUnique(buildDirectOpenSshTarget(profile.orcaVpnHost, user, profile.port, profile.identityFile, 8))
   }
 
   // 2. ~/.ssh/config alias (supports ProxyJump, ProxyCommand, custom IdentityFile)
@@ -152,20 +197,60 @@ function buildOpenSshCandidates(profile: HostProfile): OpenSshTarget[] {
     pushUnique({ target: profile.sshAlias, extraArgs: makeBaseOpenSshArgs(10) })
   }
 
-  // 3. Explicit hostname fallback (if different from alias/vpnHost)
-  if (profile.hostname && profile.hostname !== profile.orcaVpnHost) {
-    pushUnique(
-      buildDirectOpenSshTarget(
-        profile.hostname,
-        profile.username || 'root',
-        profile.port,
-        profile.identityFile,
-        10
-      )
-    )
+  // 3. Explicit hostname fallback (if different from alias/vpnHost; the alias already reaches a
+  //    hostname equal to it, with the same user)
+  if (profile.hostname && profile.hostname !== profile.orcaVpnHost && profile.hostname !== profile.sshAlias) {
+    pushUnique(buildDirectOpenSshTarget(profile.hostname, user, profile.port, profile.identityFile, 10))
   }
 
   return candidates
+}
+
+/**
+ * Applies the user's effective `StrictHostKeyChecking` for this exact invocation (`ssh -G` with
+ * the same options and target). The option is only passed when the plugin's policy differs from
+ * the user's own setting: `ask` cannot prompt here and becomes `accept-new`, and a direct target
+ * inherits `yes` from the host's alias.
+ */
+async function applyHostKeyPolicy(
+  candidate: OpenSshTarget,
+  primaryStrict: StrictHostKeyChecking | undefined
+): Promise<OpenSshTarget> {
+  const own = (await resolveSshConfig(candidate.extraArgs, candidate.target))?.strictHostKeyChecking
+  const policy = effectiveHostKeyPolicy(own, primaryStrict)
+  if (policy === own) return candidate
+  return { target: candidate.target, extraArgs: [...candidate.extraArgs, '-o', `StrictHostKeyChecking=${policy}`] }
+}
+
+/**
+ * Recognizes OpenSSH's host key verification failures (changed or revoked key, failed check), so
+ * the caller can refuse the connection instead of retrying it over ssh2.
+ */
+function openSshHostKeyError(
+  sshTarget: OpenSshTarget,
+  stderrText: string
+): HostKeyVerificationError | UnknownHostKeyError | null {
+  const { target, extraArgs } = sshTarget
+  const host = target.includes('@') ? target.slice(target.lastIndexOf('@') + 1) : target
+  if (/REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(stderrText)) {
+    return new HostKeyVerificationError(t('worker.ssh.hostKeyChanged', { host }))
+  }
+  if (/REVOKED HOST KEY DETECTED/i.test(stderrText)) {
+    return new HostKeyVerificationError(t('worker.ssh.hostKeyRevoked', { host }))
+  }
+  if (/No \S+ host key is known for .* and you have requested strict checking/i.test(stderrText)) {
+    const portIdx = extraArgs.indexOf('-p')
+    const port = portIdx >= 0 ? Number(extraArgs[portIdx + 1]) : undefined
+    return new UnknownHostKeyError(
+      t('worker.ssh.hostKeyUnknownStrict', { host, command: terminalSshCommand(target, port) })
+    )
+  }
+  if (/Host key verification failed/i.test(stderrText)) {
+    return new HostKeyVerificationError(
+      t('worker.ssh.hostKeyVerificationFailed', { host, detail: stderrText.trim() })
+    )
+  }
+  return null
 }
 
 /**
@@ -253,7 +338,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
     }
 
     const timeout = setTimeout(() => {
-      fail(new Error(`Tempo esgotado conectando via SSH em "${target}". Verifique se a VPN/host está acessível.`))
+      fail(new Error(t('worker.ssh.timeout', { target })))
     }, 18_000)
 
     proc.stderr.on('data', (chunk: Buffer) => {
@@ -270,7 +355,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
 
     proc.on('error', (err) => {
       clearTimeout(timeout)
-      fail(new Error(`Falha ao iniciar OpenSSH: ${err.message}`))
+      fail(new Error(t('worker.ssh.spawnFailed', { message: err.message })))
     })
 
     proc.on('close', (code) => {
@@ -281,8 +366,14 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
         // ignore
       }
       if (!settled) {
-        const msg = stderrText.trim() || `Conexão SSH encerrada (código ${code ?? 'desconhecido'}).`
-        fail(new Error(msg))
+        const hostKeyError = openSshHostKeyError(sshTarget, stderrText)
+        if (hostKeyError) {
+          fail(hostKeyError)
+        } else {
+          const msg =
+            stderrText.trim() || t('worker.ssh.closedWithCode', { code: code ?? t('worker.ssh.unknownCode') })
+          fail(new Error(msg))
+        }
       }
       for (const cb of closeListeners) cb()
     })
@@ -300,7 +391,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
             { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 },
             (err, stdout, stderr) => {
               if (err) {
-                rej(new Error(stderr?.trim() || err.message || 'Erro ao executar comando remoto.'))
+                rej(new Error(stderr?.trim() || err.message || t('worker.ssh.commandFailed')))
                 return
               }
               res(stdout)
@@ -319,7 +410,7 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
         tailProc.stdout.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
         tailProc.stderr.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
         tailProc.on('error', (err) => onClose(err.message))
-        tailProc.on('close', (code) => onClose(code ? `Stream encerrado (${code})` : undefined))
+        tailProc.on('close', (code) => onClose(code ? t('worker.tail.streamClosed', { code }) : undefined))
         return {
           stop: () => {
             if (!tailProc.killed) tailProc.kill('SIGTERM')
@@ -355,11 +446,19 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
   })
 }
 
+const PASSWORD_PROMPT = /pass(?:word|wort|phrase)|senha|contrase|mot de passe|wachtwoord|пароль/i
+
+/** A keyboard-interactive prompt that asks for the account password (hidden input, password wording). */
+function isPasswordPrompt(prompt: { prompt: string; echo?: boolean }): boolean {
+  return prompt.echo !== true && PASSWORD_PROMPT.test(prompt.prompt)
+}
+
 /** Direct pure-JS ssh2 connection (for manual password / privateKey + passphrase hosts). */
 async function createSsh2Session(
   profile: HostProfile,
-  secret?: string | null,
-  hostOverride?: string
+  secret: string | null | undefined,
+  hostOverride: string | undefined,
+  identity: SshIdentity
 ): Promise<{
   sftp: SftpLike
   execCommand: (cmd: string) => Promise<string>
@@ -369,17 +468,66 @@ async function createSsh2Session(
 }> {
   const client = new Ssh2Client()
   const host = hostOverride || profile.orcaVpnHost || profile.hostname || profile.sshAlias || profile.name
+  const port = profile.port || 22
+  const username = identity.user
+
+  // Host key policy and known_hosts files as OpenSSH would use them for this host, port and user.
+  const sshArgs = port !== 22 ? ['-p', String(port)] : []
+  if (username) sshArgs.push('-l', username)
+  const sshConfig = await resolveSshConfig(sshArgs, host)
+  const policy: HostKeyPolicy = effectiveHostKeyPolicy(sshConfig?.strictHostKeyChecking, identity.primaryStrict)
+  const knownHostsFiles = sshConfig?.userKnownHostsFiles.length
+    ? [...sshConfig.userKnownHostsFiles, ...sshConfig.globalKnownHostsFiles]
+    : undefined
+  const passwordAuth = profile.authMethod === 'password'
+
+  // Verify the server's host key against known_hosts before any credentials are sent.
+  const hostKeyCheck = await prepareHostKeyCheck(host, port, DEFAULT_SERVER_HOST_KEY as string[], knownHostsFiles, {
+    hashNames: sshConfig?.hashKnownHosts === true
+  })
+  let hostKeyError: Error | null = null
+
   const config: ConnectConfig = {
     host,
-    port: profile.port || 22,
-    username: profile.username || 'root',
+    port,
+    username,
     readyTimeout: 15_000,
-    keepaliveInterval: 20_000
+    keepaliveInterval: 20_000,
+    algorithms: { serverHostKey: hostKeyCheck.serverHostKeyAlgorithms as ServerHostKeyAlgorithm[] },
+    hostVerifier: (key: Buffer, verify: (valid: boolean) => void): void => {
+      const decision = hostKeyDecision(hostKeyCheck.verify(key), policy, passwordAuth)
+      if (decision.accept) {
+        if (!decision.record) {
+          verify(true)
+          return
+        }
+        hostKeyCheck.record(key).then(
+          () => verify(true),
+          () => verify(true)
+        )
+        return
+      }
+      const terminalTarget = username ? `${username}@${host}` : host
+      hostKeyError =
+        decision.reason === 'unknown'
+          ? new UnknownHostKeyError(
+              t('worker.ssh.hostKeyUnknownStrict', {
+                host: hostKeyCheck.name,
+                command: terminalSshCommand(terminalTarget, port)
+              })
+            )
+          : new HostKeyVerificationError(
+              decision.reason === 'revoked'
+                ? t('worker.ssh.hostKeyRevoked', { host: hostKeyCheck.name })
+                : t('worker.ssh.hostKeyChanged', { host: hostKeyCheck.name })
+            )
+      verify(false)
+    }
   }
 
   if (profile.authMethod === 'password') {
     if (!secret) {
-      throw new Error(`Senha não configurada para "${profile.name}". Edite o host e salve a senha.`)
+      throw new Error(t('worker.ssh.passwordMissing', { name: profile.name }))
     }
     config.password = secret
     config.tryKeyboard = true
@@ -416,12 +564,14 @@ async function createSsh2Session(
     }
 
     client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => {
-      finish(prompts.map(() => secret || ''))
+      // Only a hidden password prompt gets the password; never hand it to OTP or other questions.
+      const password = profile.authMethod === 'password' ? secret || '' : ''
+      finish(prompts.map((p) => (password && isPasswordPrompt(p) ? password : '')))
     })
 
-    client.on('error', (err) => fail(err))
+    client.on('error', (err) => fail(hostKeyError ?? err))
     client.on('close', () => {
-      if (!settled) fail(new Error('Conexão SSH encerrada antes de ficar pronta.'))
+      if (!settled) fail(hostKeyError ?? new Error(t('worker.ssh.closedBeforeReady')))
       for (const cb of closeListeners) cb()
     })
 
@@ -451,7 +601,7 @@ async function createSsh2Session(
               })
               stream.on('close', (code: number | null) => {
                 if (code && code !== 0) {
-                  rej(new Error(stderr.trim() || `Comando remoto falhou com código ${code}.`))
+                  rej(new Error(stderr.trim() || t('worker.ssh.commandExitCode', { code })))
                 } else {
                   res(stdout)
                 }
@@ -479,7 +629,7 @@ async function createSsh2Session(
             stream.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
             stream.stderr.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
             stream.on('close', (code: number | null) =>
-              onClose(code ? `Stream encerrado (${code})` : undefined)
+              onClose(code ? t('worker.tail.streamClosed', { code }) : undefined)
             )
           })
           return {
@@ -573,12 +723,24 @@ export class SshSftpTransport implements RemoteTransport {
       (profile.authMethod === 'key' && !secret)
 
     let lastError: Error | null = null
+    // A host refused under StrictHostKeyChecking=yes tells the user exactly what to do, so it is
+    // reported over later, less specific errors (e.g. the ssh2 fallback timing out).
+    let unknownHostError: UnknownHostKeyError | null = null
+    const remember = (err: unknown) => {
+      // A host key that was refused must never be retried over another transport.
+      if (err instanceof HostKeyVerificationError) throw err
+      if (err instanceof UnknownHostKeyError) unknownHostError ??= err
+      lastError = err instanceof Error ? err : new Error(String(err))
+    }
+
+    // One login name for every attempt below: never guess other accounts.
+    const identity = await resolveSshIdentity(profile)
 
     if (useOpenSsh) {
-      const candidates = buildOpenSshCandidates(profile)
+      const candidates = buildOpenSshCandidates(profile, identity.user)
       for (const candidate of candidates) {
         try {
-          const session = await createOpenSshSftpSession(candidate)
+          const session = await createOpenSshSftpSession(await applyHostKeyPolicy(candidate, identity.primaryStrict))
           return new SshSftpTransport({
             hostId: profile.id,
             hostName: profile.name,
@@ -586,7 +748,7 @@ export class SshSftpTransport implements RemoteTransport {
             ...session
           })
         } catch (err) {
-          lastError = err instanceof Error ? err : new Error(String(err))
+          remember(err)
         }
       }
     }
@@ -598,7 +760,7 @@ export class SshSftpTransport implements RemoteTransport {
 
     for (const targetHost of ssh2Hosts.length ? ssh2Hosts : [profile.sshAlias || profile.name]) {
       try {
-        const session = await createSsh2Session(profile, secret, targetHost)
+        const session = await createSsh2Session(profile, secret, targetHost, identity)
         return new SshSftpTransport({
           hostId: profile.id,
           hostName: profile.name,
@@ -606,11 +768,12 @@ export class SshSftpTransport implements RemoteTransport {
           ...session
         })
       } catch (err) {
-        lastError = err instanceof Error ? err : new Error(String(err))
+        remember(err)
       }
     }
 
-    throw lastError || new Error(`Não foi possível abrir SFTP em "${profile.name}".`)
+    if (unknownHostError) throw unknownHostError
+    throw lastError || new Error(t('worker.ssh.openFailed', { name: profile.name }))
   }
 
   realpath(remotePath: string): Promise<string> {
@@ -653,7 +816,10 @@ export class SshSftpTransport implements RemoteTransport {
 
     const entries: FileEntry[] = []
     for (const item of rawList) {
-      if (item.filename === '.' || item.filename === '..') continue
+      // Server-supplied names are untrusted. Skip `.`/`..` and anything that is not a single path
+      // segment (`/`, NUL, empty): such a name cannot exist on a sane server, and joining it into a
+      // download target would escape the folder the user chose.
+      if (!isSafeEntryName(item.filename)) continue
       const fullPath = posixJoin(resolved, item.filename)
       const isSymlink = isLinkMode(item.attrs.mode)
       let isDirectory = isDirMode(item.attrs.mode)
@@ -699,7 +865,7 @@ export class SshSftpTransport implements RemoteTransport {
   async mkdir(parentPath: string, name: string): Promise<string> {
     const clean = name.trim()
     if (!clean || clean.includes('/') || clean === '.' || clean === '..') {
-      throw new Error('Nome de pasta inválido.')
+      throw new Error(t('worker.error.invalidFolderName'))
     }
     const target = posixJoin(parentPath, clean)
     await new Promise<void>((res, rej) => {
@@ -738,7 +904,7 @@ export class SshSftpTransport implements RemoteTransport {
   async createFile(parentPath: string, name: string, content = ''): Promise<string> {
     const clean = name.trim()
     if (!clean || clean.includes('/') || clean === '.' || clean === '..') {
-      throw new Error('Nome de arquivo inválido.')
+      throw new Error(t('worker.error.invalidFileName'))
     }
     const target = posixJoin(parentPath, clean)
     await this.writeText(target, content)
@@ -748,7 +914,7 @@ export class SshSftpTransport implements RemoteTransport {
   async rename(oldPath: string, newName: string): Promise<string> {
     const clean = newName.trim()
     if (!clean || clean.includes('/') || clean === '.' || clean === '..') {
-      throw new Error('Novo nome inválido.')
+      throw new Error(t('worker.error.invalidNewName'))
     }
     const newPath = posixJoin(posixDirname(oldPath), clean)
     await this.renameExact(oldPath, newPath)
@@ -785,7 +951,7 @@ export class SshSftpTransport implements RemoteTransport {
   private async deleteSingleRecursive(targetPath: string): Promise<void> {
     const clean = targetPath.replace(/\/+$/, '') || '/'
     if (clean === '/') {
-      throw new Error('Operação bloqueada por segurança: não é permitido excluir "/".')
+      throw new Error(t('worker.error.deleteRootBlocked'))
     }
 
     const st = await new Promise<{ mode: number }>((res, rej) => {
@@ -819,7 +985,7 @@ export class SshSftpTransport implements RemoteTransport {
 
   async chmod(remotePath: string, modeStr: string): Promise<void> {
     if (!/^[0-7]{3,4}$/.test(modeStr.trim())) {
-      throw new Error('Permissão inválida. Use formato octal como 644 ou 755.')
+      throw new Error(t('worker.error.invalidMode'))
     }
     const mode = Number.parseInt(modeStr.trim(), 8)
     await new Promise<void>((res, rej) => {
@@ -862,10 +1028,10 @@ export class SshSftpTransport implements RemoteTransport {
 
   async readBytes(remotePath: string, maxBytes: number): Promise<Buffer> {
     const st = await this.stat(remotePath)
-    if (st.isDirectory) throw new Error('O caminho selecionado é uma pasta.')
+    if (st.isDirectory) throw new Error(t('worker.error.pathIsFolder'))
     if (st.size > maxBytes) {
       throw new Error(
-        `Arquivo muito grande (${Math.ceil(st.size / 1024)} KB > limite de ${Math.ceil(maxBytes / 1024)} KB).`
+        t('worker.error.fileTooLarge', { size: Math.ceil(st.size / 1024), limit: Math.ceil(maxBytes / 1024) })
       )
     }
 
@@ -888,16 +1054,19 @@ export class SshSftpTransport implements RemoteTransport {
 
   async readText(remotePath: string, maxBytes: number, forceText = false): Promise<EditorFilePayload> {
     const st = await this.stat(remotePath)
-    if (st.isDirectory) throw new Error('Não é possível abrir uma pasta no editor.')
+    if (st.isDirectory) throw new Error(t('worker.error.folderInEditor'))
     if (st.size > maxBytes) {
       throw new Error(
-        `Arquivo muito grande para o editor rápido (${Math.ceil(st.size / 1024)} KB > limite de ${Math.ceil(maxBytes / 1024)} KB).`
+        t('worker.error.fileTooLargeForEditor', {
+          size: Math.ceil(st.size / 1024),
+          limit: Math.ceil(maxBytes / 1024)
+        })
       )
     }
 
     const full = await this.readBytes(remotePath, maxBytes)
     if (!forceText && looksBinary(full)) {
-      throw new Error('Este arquivo parece ser binário. Use "Abrir como texto" se quiser forçar a visualização.')
+      throw new Error(t('worker.error.binaryFile'))
     }
     return {
       side: 'remote',
@@ -971,6 +1140,8 @@ export class SshSftpTransport implements RemoteTransport {
     const results: SearchResultEntry[] = []
     for (const fullPath of slice) {
       const name = posixBasename(fullPath)
+      // `find` output comes from the server; drop lines that do not end in a usable file name.
+      if (!isSafeEntryName(name)) continue
       const rel = fullPath.startsWith(`${root}/`) ? fullPath.slice(root.length + 1) : fullPath
       let isDirectory = false
       try {

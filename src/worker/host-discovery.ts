@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { t } from '../shared/i18n/index.ts'
 import type { HostProfile, SaveHostInput } from '../shared/types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -163,6 +164,16 @@ export async function readLocalSshConfig(): Promise<ParsedSshConfigHost[]> {
   }
 }
 
+/**
+ * The username a saved binding contributes. The host dialog has no username field in OpenSSH
+ * mode (the alias defines the user), yet older versions stored a hidden default of `root` there,
+ * which must not turn into login attempts as root.
+ */
+function bindingUsername(binding: StoredHostBinding | undefined): string | undefined {
+  if (!binding || binding.authMethod === 'openssh') return undefined
+  return binding.username || undefined
+}
+
 export function mergeDiscoveredHosts(params: {
   orcaHosts: OrcaHostListItem[]
   orcaEnvs: OrcaEnvironmentItem[]
@@ -207,13 +218,18 @@ export function mergeDiscoveredHosts(params: {
       id: `orca-ssh:${h.id}`,
       name: h.name,
       kind: 'orca-ssh',
-      sourceLabel: orcaStatus === 'connected' ? 'Orca SSH · Conectado' : orcaStatus === 'connecting' ? 'Orca SSH · Conectando' : 'Orca SSH',
+      sourceLabel:
+        orcaStatus === 'connected'
+          ? t('worker.hosts.orcaSshConnected')
+          : orcaStatus === 'connecting'
+            ? t('worker.hosts.orcaSshConnecting')
+            : 'Orca SSH',
       connected: orcaStatus === 'connected',
       orcaStatus,
       sshAlias: binding?.sshAlias || cfg?.alias || h.name,
       hostname: binding?.hostname || cfg?.hostname || h.name,
       port: binding?.port || cfg?.port || 22,
-      username: binding?.username || cfg?.user,
+      username: bindingUsername(binding) || cfg?.user,
       identityFile: binding?.identityFile || cfg?.identityFile,
       authMethod: binding?.authMethod || 'openssh',
       orcaSshTargetId: h.id,
@@ -248,7 +264,7 @@ export function mergeDiscoveredHosts(params: {
     const resolvedAlias = binding?.sshAlias || linkedSsh?.name || cfgMatch?.alias
     // Prefer live VPN IP from Orca's connected endpoint over potentially stale MagicDNS hostnames in ~/.ssh/config
     const resolvedHostname = binding?.hostname || vpnHost || cfgMatch?.hostname
-    const resolvedUsername = binding?.username || cfgMatch?.user
+    const resolvedUsername = bindingUsername(binding) || cfgMatch?.user
     const hasUsableTransport = Boolean(binding || resolvedAlias || vpnHost)
 
     const envOrcaStatus: 'connected' | 'connecting' | 'disconnected' = linkedSsh
@@ -264,10 +280,10 @@ export function mergeDiscoveredHosts(params: {
       name: h.name,
       kind: 'orca-env',
       sourceLabel: linkedSsh
-        ? 'Orca Remoto · Túnel SSH'
+        ? t('worker.hosts.orcaRemoteTunnel')
         : vpnHost
-          ? `Orca Remoto · VPN (${vpnHost})`
-          : 'Orca Remoto',
+          ? t('worker.hosts.orcaRemoteVpn', { host: vpnHost })
+          : t('worker.hosts.orcaRemote'),
       connected: envOrcaStatus === 'connected',
       orcaStatus: envOrcaStatus,
       sshAlias: resolvedAlias,
@@ -294,7 +310,9 @@ export function mergeDiscoveredHosts(params: {
       id: `ssh-config:${cfg.alias}`,
       name: cfg.alias,
       kind: 'ssh-config',
-      sourceLabel: cfg.hostname ? `SSH Config (${cfg.hostname})` : 'SSH Config',
+      sourceLabel: cfg.hostname
+        ? t('worker.hosts.sshConfigWithHost', { host: cfg.hostname })
+        : t('worker.hosts.sshConfig'),
       sshAlias: cfg.alias,
       hostname: cfg.hostname || cfg.alias,
       port: cfg.port || 22,
@@ -311,11 +329,13 @@ export function mergeDiscoveredHosts(params: {
       id: b.id,
       name: b.name,
       kind: 'manual',
-      sourceLabel: `Manual (${b.username}@${b.hostname})`,
+      sourceLabel: bindingUsername(b)
+        ? t('worker.hosts.manual', { user: b.username, host: b.hostname })
+        : t('worker.hosts.manualNoUser', { host: b.hostname }),
       sshAlias: b.sshAlias,
       hostname: b.hostname,
       port: b.port || 22,
-      username: b.username,
+      username: bindingUsername(b),
       identityFile: b.identityFile,
       authMethod: b.authMethod,
       defaultRemotePath: b.defaultRemotePath,
