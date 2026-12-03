@@ -71,6 +71,8 @@ export default {
   'worker.error.invalidFolderName': 'Nome de pasta inválido.',
   'worker.error.invalidFileName': 'Nome de arquivo inválido.',
   'worker.error.invalidNewName': 'Novo nome inválido.',
+  'worker.error.alreadyExists': '"{name}" já existe. Escolha outro nome.',
+  'worker.error.noFreeBackupName': 'Nenhum nome livre encontrado para o backup de "{name}".',
   'worker.error.deleteRootBlocked': 'Operação bloqueada por segurança: não é permitido excluir "/".',
   'worker.error.deletePathBlocked': 'Operação bloqueada por segurança para o caminho: {path}',
   'worker.error.invalidMode': 'Permissão inválida. Use formato octal como 644 ou 755.',

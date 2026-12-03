@@ -71,6 +71,8 @@ export default {
   'worker.error.invalidFolderName': 'Nombre de carpeta no válido.',
   'worker.error.invalidFileName': 'Nombre de archivo no válido.',
   'worker.error.invalidNewName': 'Nombre nuevo no válido.',
+  'worker.error.alreadyExists': '"{name}" ya existe. Elige otro nombre.',
+  'worker.error.noFreeBackupName': 'No se encontró un nombre libre para la copia de seguridad de "{name}".',
   'worker.error.deleteRootBlocked': 'Bloqueado por seguridad: no se permite eliminar "/".',
   'worker.error.deletePathBlocked': 'Bloqueado por seguridad para esta ruta: {path}',
   'worker.error.invalidMode': 'Permisos no válidos. Usa formato octal, como 644 o 755.',

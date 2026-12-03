@@ -76,6 +76,8 @@ export default {
   'worker.error.invalidFolderName': 'Invalid folder name.',
   'worker.error.invalidFileName': 'Invalid file name.',
   'worker.error.invalidNewName': 'Invalid new name.',
+  'worker.error.alreadyExists': '"{name}" already exists. Choose another name.',
+  'worker.error.noFreeBackupName': 'No free backup name found for "{name}".',
   'worker.error.deleteRootBlocked': 'Blocked for safety: deleting "/" is not allowed.',
   'worker.error.deletePathBlocked': 'Blocked for safety for this path: {path}',
   'worker.error.invalidMode': 'Invalid permissions. Use octal format such as 644 or 755.',

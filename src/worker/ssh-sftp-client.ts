@@ -28,6 +28,7 @@ import type {
   SearchResultEntry
 } from '../shared/types.ts'
 import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
+import { AlreadyExistsError } from './no-overwrite.ts'
 import { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS, type TailHandle } from './transport-types.ts'
 
 export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
@@ -35,6 +36,8 @@ export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
 const S_IFMT = 0o170000
 const S_IFDIR = 0o040000
 const S_IFLNK = 0o120000
+/** SSH_FX_NO_SUCH_FILE (SFTP v3 status code) */
+const SFTP_STATUS_NO_SUCH_FILE = 2
 
 function isDirMode(mode: number): boolean {
   return (mode & S_IFMT) === S_IFDIR
@@ -59,6 +62,8 @@ interface SftpLike {
   rmdir(path: string, cb: (err?: Error) => void): void
   unlink(path: string, cb: (err?: Error) => void): void
   rename(srcPath: string, destPath: string, cb: (err?: Error) => void): void
+  /** posix-rename@openssh.com; throws synchronously when the server does not offer the extension */
+  ext_openssh_rename?(srcPath: string, destPath: string, cb: (err?: Error) => void): void
   chmod(path: string, mode: number | string, cb: (err?: Error) => void): void
   open(path: string, flags: number | string, cb: (err: Error | undefined, handle: Buffer) => void): void
   read(handle: Buffer, buf: Buffer, offset: number, length: number, position: number, cb: (err: Error | undefined, bytesRead: number) => void): void
@@ -704,9 +709,15 @@ export class SshSftpTransport implements RemoteTransport {
       throw new Error(t('worker.error.invalidFolderName'))
     }
     const target = posixJoin(parentPath, clean)
-    await new Promise<void>((res, rej) => {
-      this.sftp.mkdir(target, (err) => (err ? rej(err) : res()))
-    })
+    try {
+      await new Promise<void>((res, rej) => {
+        this.sftp.mkdir(target, (err) => (err ? rej(err) : res()))
+      })
+    } catch (err) {
+      // SFTP v3 reports EEXIST only as a generic failure
+      if (await this.lstatIfExists(target).catch(() => null)) throw new AlreadyExistsError(target, clean)
+      throw err
+    }
     return target
   }
 
@@ -743,7 +754,27 @@ export class SshSftpTransport implements RemoteTransport {
       throw new Error(t('worker.error.invalidFileName'))
     }
     const target = posixJoin(parentPath, clean)
-    await this.writeText(target, content)
+    let handle: Buffer
+    try {
+      // Exclusive create (CREAT | EXCL): an existing file is never truncated
+      handle = await this.openHandle(target, SFTP_OPEN_FLAGS.WRITE_CREATE_EXCL)
+    } catch (err) {
+      if (await this.lstatIfExists(target).catch(() => null)) throw new AlreadyExistsError(target, clean)
+      throw err
+    }
+    const buf = Buffer.from(content, 'utf8')
+    try {
+      const chunkSize = 64 * 1024
+      for (let offset = 0; offset < buf.length; offset += chunkSize) {
+        await this.writeChunk(handle, buf, offset, Math.min(chunkSize, buf.length - offset), offset)
+      }
+    } catch (err) {
+      // The file is our own fresh one: remove the partial result
+      await this.closeHandle(handle).catch(() => undefined)
+      await this.unlink(target).catch(() => undefined)
+      throw err
+    }
+    await this.closeHandle(handle)
     return target
   }
 
@@ -753,23 +784,87 @@ export class SshSftpTransport implements RemoteTransport {
       throw new Error(t('worker.error.invalidNewName'))
     }
     const newPath = posixJoin(posixDirname(oldPath), clean)
-    await this.renameExact(oldPath, newPath)
+    if (newPath === oldPath) return newPath
+    await this.renameNoOverwrite(oldPath, newPath)
     return newPath
   }
 
-  async renameExact(oldPath: string, newPath: string): Promise<void> {
-    await new Promise<void>((res, rej) => {
-      this.sftp.rename(oldPath, newPath, (err) => {
-        if (!err) {
-          res()
-          return
-        }
-        // SFTP v3 rename fails if destination already exists: unlink destination & retry
-        this.sftp.unlink(newPath, () => {
-          this.sftp.rename(oldPath, newPath, (err2) => (err2 ? rej(err2) : res()))
-        })
+  /** lstat that resolves null when the server reports "no such file" (other errors propagate). */
+  private lstatIfExists(remotePath: string): Promise<{ mode: number } | null> {
+    return new Promise((res, rej) => {
+      this.sftp.lstat(remotePath, (err, st) => {
+        if (!err) res(st)
+        else if ((err as Error & { code?: unknown }).code === SFTP_STATUS_NO_SUCH_FILE) res(null)
+        else rej(err)
       })
     })
+  }
+
+  private plainRename(oldPath: string, newPath: string): Promise<void> {
+    return new Promise((res, rej) => {
+      this.sftp.rename(oldPath, newPath, (err) => (err ? rej(err) : res()))
+    })
+  }
+
+  /** Atomic replacing rename via posix-rename@openssh.com; resolves false when the server lacks it. */
+  private posixRename(oldPath: string, newPath: string): Promise<boolean> {
+    return new Promise((res, rej) => {
+      if (typeof this.sftp.ext_openssh_rename !== 'function') {
+        res(false)
+        return
+      }
+      try {
+        this.sftp.ext_openssh_rename(oldPath, newPath, (err) => (err ? rej(err) : res(true)))
+      } catch {
+        res(false)
+      }
+    })
+  }
+
+  /**
+   * Renames without ever replacing an existing entry (user rename, backups). SFTP v3 servers such as
+   * OpenSSH already refuse to rename onto an existing name; the check also covers servers that do not.
+   */
+  async renameNoOverwrite(oldPath: string, newPath: string): Promise<void> {
+    if (await this.lstatIfExists(newPath)) {
+      if (!(await this.isCaseOnlyRename(oldPath, newPath))) {
+        throw new AlreadyExistsError(newPath, posixBasename(newPath))
+      }
+      // Case-only rename on a case-insensitive server: the "existing" entry is the source itself.
+      // A plain SFTP rename is refused there, so prefer the POSIX rename.
+      if (await this.posixRename(oldPath, newPath)) return
+    }
+    await this.plainRename(oldPath, newPath)
+  }
+
+  /** True when newPath differs from oldPath only in letter case and no entry has exactly that name. */
+  private async isCaseOnlyRename(oldPath: string, newPath: string): Promise<boolean> {
+    if (oldPath === newPath || oldPath.toLowerCase() !== newPath.toLowerCase()) return false
+    const { entries } = await this.listDir(posixDirname(newPath))
+    const newName = posixBasename(newPath)
+    return !entries.some((e) => e.name === newName)
+  }
+
+  /**
+   * Replacing rename, only for an overwrite the user already confirmed (finalizing a `.part` file).
+   * Uses the atomic posix-rename@openssh.com when available. Otherwise a plain SFTP v3 rename fails
+   * when the target exists; the target is then removed only when that is really the reason: the
+   * source still exists and the target is an existing non-directory. Any other failure is reported
+   * with the target untouched.
+   */
+  async renameOverwrite(oldPath: string, newPath: string): Promise<void> {
+    if (await this.posixRename(oldPath, newPath)) return
+    try {
+      await this.plainRename(oldPath, newPath)
+    } catch (err) {
+      const [source, target] = await Promise.all([
+        this.lstatIfExists(oldPath).catch(() => null),
+        this.lstatIfExists(newPath).catch(() => null)
+      ])
+      if (!source || !target || isDirMode(target.mode)) throw err
+      await this.unlink(newPath)
+      await this.plainRename(oldPath, newPath)
+    }
   }
 
   async unlink(remotePath: string): Promise<void> {

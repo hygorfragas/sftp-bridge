@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -141,6 +141,10 @@ async function startTestSftpServer(): Promise<{
             const isWrite = (flags & 0x02) !== 0
             const isCreat = (flags & 0x08) !== 0
             const isTrunc = (flags & 0x10) !== 0
+            const isExcl = (flags & 0x20) !== 0
+            if (dirs.has(p)) return fail(reqId, STATUS_CODE.FAILURE)
+            // Like OpenSSH (O_CREAT | O_EXCL): an exclusive create fails when the file exists
+            if (isCreat && isExcl && files.has(p)) return fail(reqId, STATUS_CODE.FAILURE)
             if (!files.has(p)) {
               if (!isCreat) return fail(reqId)
               files.set(p, { data: Buffer.alloc(0), mode: 0o100644, mtimeSec: Math.floor(Date.now() / 1000) })
@@ -181,7 +185,10 @@ async function startTestSftpServer(): Promise<{
           })
 
           sftp.on('MKDIR', (reqId, path) => {
-            dirs.add(normalize(path))
+            const p = normalize(path)
+            // mkdir(2) fails with EEXIST, which OpenSSH reports as a generic failure
+            if (dirs.has(p) || files.has(p)) return fail(reqId, STATUS_CODE.FAILURE)
+            dirs.add(p)
             ok(reqId)
           })
 
@@ -200,6 +207,8 @@ async function startTestSftpServer(): Promise<{
             const n = normalize(newPath)
             const f = files.get(o)
             if (!f) return fail(reqId)
+            // SFTP v3 (draft-02 6.5) and OpenSSH: renaming onto an existing name is an error
+            if (files.has(n) || dirs.has(n)) return fail(reqId, STATUS_CODE.FAILURE)
             files.set(n, f)
             files.delete(o)
             ok(reqId)
@@ -568,5 +577,271 @@ test('E2E: pipelined upload & download of >1MB binary over real SFTP v3 preserve
   } finally {
     await srv.close()
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+const memFile = (text: string): MemFile => ({
+  data: Buffer.from(text),
+  mode: 0o100644,
+  mtimeSec: Math.floor(Date.now() / 1000)
+})
+
+/** Backup stamps (as the worker writes them) for a window of seconds around now. */
+function backupStampsAroundNow(beforeSec = 2, afterSec = 20): string[] {
+  const now = Date.now()
+  const stamps: string[] = []
+  for (let s = -beforeSec; s <= afterSec; s++) {
+    stamps.push(new Date(now + s * 1000).toISOString().replace(/[:.]/g, '-').slice(0, 19))
+  }
+  return stamps
+}
+
+type TestWorker = Awaited<ReturnType<typeof mountWorker>>
+
+/** Mounts a worker and always disconnects and deactivates it, so a failing assertion cannot hang the server close. */
+async function withTestWorker(fn: (worker: TestWorker) => Promise<void>): Promise<void> {
+  const worker = await mountWorker(workerMod, {
+    host: mockHost({
+      results: { 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true } }
+    })
+  })
+  try {
+    await fn(worker)
+    assert.equal(worker.refusals.length, 0)
+  } finally {
+    await worker.request('connection.disconnect', {}).catch(() => undefined)
+    await worker.deactivate().catch(() => undefined)
+  }
+}
+
+test('E2E: rename, new file and new folder never overwrite existing entries (local + remote)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sftp-bridge-e2e-noclobber-'))
+  const srv = await startTestSftpServer()
+  try {
+    await withTestWorker(async (worker) => {
+      // Local
+      await writeFile(join(dir, 'a.conf'), 'local-A')
+      await writeFile(join(dir, 'b.conf'), 'local-B')
+      await mkdir(join(dir, 'sub'))
+      await assert.rejects(
+        () => worker.request('fs.rename', { side: 'local', oldPath: join(dir, 'a.conf'), newName: 'b.conf' }),
+        /already exists/
+      )
+      assert.equal(await readFile(join(dir, 'a.conf'), 'utf8'), 'local-A')
+      assert.equal(await readFile(join(dir, 'b.conf'), 'utf8'), 'local-B')
+      await assert.rejects(
+        () => worker.request('fs.rename', { side: 'local', oldPath: join(dir, 'a.conf'), newName: 'sub' }),
+        /already exists/
+      )
+      await assert.rejects(
+        () => worker.request('fs.createFile', { side: 'local', parentPath: dir, name: 'b.conf', content: '' }),
+        /already exists/
+      )
+      assert.equal(await readFile(join(dir, 'b.conf'), 'utf8'), 'local-B')
+      await assert.rejects(
+        () => worker.request('fs.mkdir', { side: 'local', parentPath: dir, name: 'sub' }),
+        /already exists/
+      )
+      await assert.rejects(
+        () => worker.request('fs.mkdir', { side: 'local', parentPath: dir, name: 'b.conf' }),
+        /already exists/
+      )
+      assert.equal(await readFile(join(dir, 'b.conf'), 'utf8'), 'local-B')
+      // Renaming to a free name and creating new entries still works
+      const localRenamed = await worker.request('fs.rename', { side: 'local', oldPath: join(dir, 'a.conf'), newName: 'c.conf' })
+      assert.equal(localRenamed.newPath, join(dir, 'c.conf'))
+      assert.equal(await readFile(join(dir, 'c.conf'), 'utf8'), 'local-A')
+      await worker.request('fs.createFile', { side: 'local', parentPath: dir, name: 'new.txt', content: 'fresh' })
+      assert.equal(await readFile(join(dir, 'new.txt'), 'utf8'), 'fresh')
+      await worker.request('fs.mkdir', { side: 'local', parentPath: dir, name: 'newdir' })
+      assert.deepEqual(await readdir(join(dir, 'newdir')), [])
+
+      // Remote
+      srv.files.set('/root/a.conf', memFile('remote-A'))
+      srv.files.set('/root/b.conf', memFile('remote-B'))
+      const saved = await worker.request('hosts.save', {
+        name: 'No Clobber Server',
+        hostname: '127.0.0.1',
+        port: srv.port,
+        username: 'tester',
+        authMethod: 'password',
+        password: srv.password,
+        defaultRemotePath: '/root'
+    })
+    await worker.request('connection.connect', { hostId: saved.host.id })
+    const hostId = saved.host.id
+
+    await assert.rejects(
+      () => worker.request('fs.rename', { side: 'remote', hostId, oldPath: '/root/a.conf', newName: 'b.conf' }),
+      /already exists/
+    )
+    assert.equal(srv.files.get('/root/a.conf')?.data.toString('utf8'), 'remote-A')
+    assert.equal(srv.files.get('/root/b.conf')?.data.toString('utf8'), 'remote-B')
+    // A rename that fails for another reason (missing source) must not touch the target
+    await assert.rejects(() =>
+      worker.request('fs.rename', { side: 'remote', hostId, oldPath: '/root/missing.conf', newName: 'b.conf' })
+    )
+    assert.equal(srv.files.get('/root/b.conf')?.data.toString('utf8'), 'remote-B')
+    await assert.rejects(
+      () => worker.request('fs.createFile', { side: 'remote', hostId, parentPath: '/root', name: 'b.conf', content: '' }),
+      /already exists/
+    )
+    assert.equal(srv.files.get('/root/b.conf')?.data.toString('utf8'), 'remote-B')
+    await assert.rejects(
+      () => worker.request('fs.mkdir', { side: 'remote', hostId, parentPath: '/root', name: 'sub' }),
+      /already exists/
+    )
+    const remoteRenamed = await worker.request('fs.rename', { side: 'remote', hostId, oldPath: '/root/a.conf', newName: 'c.conf' })
+    assert.equal(remoteRenamed.newPath, '/root/c.conf')
+    assert.equal(srv.files.get('/root/c.conf')?.data.toString('utf8'), 'remote-A')
+    assert.equal(srv.files.has('/root/a.conf'), false)
+    const createdRemote = await worker.request('fs.createFile', {
+      side: 'remote',
+      hostId,
+      parentPath: '/root',
+      name: 'new.txt',
+      content: 'fresh'
+    })
+    assert.equal(createdRemote.createdPath, '/root/new.txt')
+    assert.equal(srv.files.get('/root/new.txt')?.data.toString('utf8'), 'fresh')
+
+    })
+  } finally {
+    await srv.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('E2E: backups never replace an existing backup, and a confirmed overwrite still replaces the target', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sftp-bridge-e2e-bak-'))
+  const srv = await startTestSftpServer()
+  const stamps = backupStampsAroundNow()
+  try {
+    await withTestWorker(async (worker) => {
+      const saved = await worker.request('hosts.save', {
+        name: 'Backup Server',
+        hostname: '127.0.0.1',
+        port: srv.port,
+        username: 'tester',
+        authMethod: 'password',
+        password: srv.password,
+        defaultRemotePath: '/root'
+    })
+    await worker.request('connection.connect', { hostId: saved.host.id })
+    const hostId = saved.host.id
+    let completed = 0
+    const waitForNextCompletion = async () => {
+      completed++
+      await waitUntil(async () => (await worker.request('transfers.list')).snapshot.completedCount >= completed)
+    }
+
+    /** Checks that every earlier backup survived and exactly one new backup holds the replaced content. */
+    const assertBackups = (all: Map<string, string>, target: string, replaced: string, earlier: Map<string, string>) => {
+      for (const [name, content] of earlier) {
+        assert.equal(all.get(name), content, `existing backup ${name} must be kept`)
+      }
+      const added = [...all.keys()].filter((n) => n.startsWith(`${target}.`) && n.endsWith('.bak') && !earlier.has(n))
+      assert.equal(added.length, 1, `exactly one new backup expected, got ${added.join(', ')}`)
+      assert.equal(all.get(added[0]), replaced)
+    }
+    const earlierBackups = (target: string, tag: string) => {
+      const m = new Map<string, string>([[`${target}.bak`, `${tag}-plain-bak`]])
+      for (const s of stamps) m.set(`${target}.${s}.bak`, `${tag}-${s}`)
+      return m
+    }
+
+    // 1. Download onto an existing local file, with backup (TransferManager, local side)
+    srv.files.set('/root/cfg.txt', memFile('remote-new'))
+    await writeFile(join(dir, 'cfg.txt'), 'local-current')
+    const localEarlier = earlierBackups(join(dir, 'cfg.txt'), 'local')
+    for (const [p, c] of localEarlier) await writeFile(p, c)
+    await worker.request('transfers.enqueue', {
+      hostId,
+      direction: 'download',
+      items: [{ sourcePath: '/root/cfg.txt', targetDir: dir, isDirectory: false, name: 'cfg.txt', backupBeforeOverwrite: true, size: 10 }]
+    })
+    await waitForNextCompletion()
+    assert.equal(await readFile(join(dir, 'cfg.txt'), 'utf8'), 'remote-new')
+    const localAll = new Map<string, string>()
+    for (const n of await readdir(dir)) localAll.set(join(dir, n), await readFile(join(dir, n), 'utf8'))
+    assertBackups(localAll, join(dir, 'cfg.txt'), 'local-current', localEarlier)
+
+    const remoteAll = () => new Map([...srv.files].map(([p, f]) => [p, f.data.toString('utf8')]))
+
+    // 2. Upload onto an existing remote file, with backup (TransferManager, remote side)
+    await writeFile(join(dir, 'up.txt'), 'local-new')
+    srv.files.set('/root/up.txt', memFile('remote-current'))
+    const upEarlier = earlierBackups('/root/up.txt', 'up')
+    for (const [p, c] of upEarlier) srv.files.set(p, memFile(c))
+    await worker.request('transfers.enqueue', {
+      hostId,
+      direction: 'upload',
+      items: [{ sourcePath: join(dir, 'up.txt'), targetDir: '/root', isDirectory: false, name: 'up.txt', backupBeforeOverwrite: true, size: 9 }]
+    })
+    await waitForNextCompletion()
+    assert.equal(srv.files.get('/root/up.txt')?.data.toString('utf8'), 'local-new')
+    assertBackups(remoteAll(), '/root/up.txt', 'remote-current', upEarlier)
+
+    // 3. Finder chunked upload onto an existing remote file, with backup
+    srv.files.set('/root/fin.txt', memFile('fin-current'))
+    const finEarlier = earlierBackups('/root/fin.txt', 'fin')
+    for (const [p, c] of finEarlier) srv.files.set(p, memFile(c))
+    const up = await worker.request('fs.uploadChunkInit', { targetDir: '/root', name: 'fin.txt', backupBeforeOverwrite: true })
+    await worker.request('fs.uploadChunkWrite', { uploadId: up.uploadId, offset: 0, dataBase64: Buffer.from('fin-new').toString('base64') })
+    await worker.request('fs.uploadChunkFinish', { uploadId: up.uploadId })
+    assert.equal(srv.files.get('/root/fin.txt')?.data.toString('utf8'), 'fin-new')
+    assertBackups(remoteAll(), '/root/fin.txt', 'fin-current', finEarlier)
+
+    // 4. Confirmed overwrite without backup still replaces the existing target
+    await writeFile(join(dir, 'plain.txt'), 'plain-new')
+    srv.files.set('/root/plain.txt', memFile('plain-old'))
+    await worker.request('transfers.enqueue', {
+      hostId,
+      direction: 'upload',
+      items: [{ sourcePath: join(dir, 'plain.txt'), targetDir: '/root', isDirectory: false, name: 'plain.txt', size: 9 }]
+    })
+    await waitForNextCompletion()
+    assert.equal(srv.files.get('/root/plain.txt')?.data.toString('utf8'), 'plain-new')
+    assert.equal([...srv.files.keys()].some((p) => p.startsWith('/root/plain.txt.')), false)
+
+    srv.files.set('/root/chunk.txt', memFile('chunk-old'))
+    const up2 = await worker.request('fs.uploadChunkInit', { targetDir: '/root', name: 'chunk.txt' })
+    await worker.request('fs.uploadChunkWrite', { uploadId: up2.uploadId, offset: 0, dataBase64: Buffer.from('chunk-new').toString('base64') })
+    await worker.request('fs.uploadChunkFinish', { uploadId: up2.uploadId })
+    assert.equal(srv.files.get('/root/chunk.txt')?.data.toString('utf8'), 'chunk-new')
+    assert.equal([...srv.files.keys()].some((p) => p.startsWith('/root/chunk.txt.')), false)
+
+    })
+  } finally {
+    await srv.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('E2E: finalizing an upload deletes the existing target only when it really blocks the rename', async () => {
+  const srv = await startTestSftpServer()
+  srv.files.set('/root/target.txt', memFile('keep-me'))
+  try {
+    await withTestWorker(async (worker) => {
+      const saved = await worker.request('hosts.save', {
+        name: 'Finalize Server',
+        hostname: '127.0.0.1',
+        port: srv.port,
+        username: 'tester',
+        authMethod: 'password',
+        password: srv.password,
+        defaultRemotePath: '/root'
+    })
+    await worker.request('connection.connect', { hostId: saved.host.id })
+
+    // The temporary .part vanishes before the final rename: that failure must not delete the target
+    const up = await worker.request('fs.uploadChunkInit', { targetDir: '/root', name: 'target.txt' })
+    await worker.request('fs.uploadChunkWrite', { uploadId: up.uploadId, offset: 0, dataBase64: Buffer.from('incoming').toString('base64') })
+    srv.files.delete('/root/target.txt.orca-sftp.part')
+    await assert.rejects(() => worker.request('fs.uploadChunkFinish', { uploadId: up.uploadId }))
+    assert.equal(srv.files.get('/root/target.txt')?.data.toString('utf8'), 'keep-me')
+    })
+  } finally {
+    await srv.close()
   }
 })

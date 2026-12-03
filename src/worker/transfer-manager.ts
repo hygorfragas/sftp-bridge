@@ -9,6 +9,8 @@ import type {
   TransferPriority,
   TransferSnapshot
 } from '../shared/types.ts'
+import { backupLocalBeforeOverwrite } from './local-fs.ts'
+import { backupRemoteBeforeOverwrite } from './no-overwrite.ts'
 import { type RemoteTransport, SFTP_OPEN_FLAGS } from './transport-types.ts'
 
 export interface EnqueueTransferItemInput {
@@ -654,40 +656,16 @@ export class TransferManager {
       if (entry.backupBeforeOverwrite) {
         await this.backupExistingRemote(task.targetPath, transport)
       }
-      await transport.renameExact(task.tempTargetPath, task.targetPath)
+      await transport.renameOverwrite(task.tempTargetPath, task.targetPath)
     }
   }
 
   private async backupExistingRemote(targetPath: string, transport: RemoteTransport): Promise<void> {
-    try {
-      await transport.stat(targetPath)
-    } catch {
-      return
-    }
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-    const bakPath = `${targetPath}.bak`
-    try {
-      await transport.stat(bakPath)
-      await transport.renameExact(targetPath, `${targetPath}.${stamp}.bak`)
-    } catch {
-      await transport.renameExact(targetPath, bakPath)
-    }
+    await backupRemoteBeforeOverwrite(transport, targetPath)
   }
 
   private async backupExistingLocal(targetPath: string): Promise<void> {
-    try {
-      await stat(targetPath)
-    } catch {
-      return
-    }
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-    const bakPath = `${targetPath}.bak`
-    try {
-      await stat(bakPath)
-      await rename(targetPath, `${targetPath}.${stamp}.bak`)
-    } catch {
-      await rename(targetPath, bakPath)
-    }
+    await backupLocalBeforeOverwrite(targetPath)
   }
 
   private async downloadSingleFile(
@@ -771,7 +749,7 @@ export class TransferManager {
       if (entry.backupBeforeOverwrite) {
         await this.backupExistingRemote(task.targetPath, targetTransport)
       }
-      await targetTransport.renameExact(task.tempTargetPath, task.targetPath)
+      await targetTransport.renameOverwrite(task.tempTargetPath, task.targetPath)
     }
   }
 
