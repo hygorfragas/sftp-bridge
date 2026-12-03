@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/pr
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { after } from 'node:test'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { Server as Ssh2ServerType, utils as Ssh2Utils } from 'ssh2'
 import '../src/protocol.ts'
@@ -17,6 +18,7 @@ import {
   prepareHostKeyCheck
 } from '../src/worker/known-hosts.ts'
 import * as workerMod from '../dist/worker.mjs'
+import { installFakeSsh } from './fake-ssh.ts'
 
 const require = createRequire(import.meta.url)
 const { Server: Ssh2Server, utils } = require('ssh2') as { Server: typeof Ssh2ServerType; utils: typeof Ssh2Utils }
@@ -132,19 +134,21 @@ test('known key types are offered first so the server presents its recorded key'
   assert.deepEqual(orderHostKeyAlgorithms(['sk-ssh-ed25519@openssh.com'], available), available)
 })
 
-test('unknown host is appended to known_hosts (0700 dir, 0600 file) and matches afterwards; mismatch is not appended', async () => {
+test('unknown host is recorded in known_hosts (0700 dir, 0600 file) and matches afterwards; mismatch is not recorded', async () => {
   const home = await mkdtemp(join(tmpdir(), 'sftp-bridge-kh-'))
   try {
     const path = join(home, '.ssh', 'known_hosts')
     const check = await prepareHostKeyCheck('192.0.2.7', 2200, ['ssh-ed25519'], path)
-    assert.equal((await check.verify(ED_A)).status, 'unknown')
+    assert.equal(check.verify(ED_A).status, 'unknown')
+    await assert.rejects(() => stat(path), /ENOENT/) // checking alone writes nothing
+    await check.record(ED_A)
     assert.equal(await readFile(path, 'utf8'), `[192.0.2.7]:2200 ssh-ed25519 ${ED_A.toString('base64')}\n`)
     assert.equal((await stat(path)).mode & 0o777, 0o600)
     assert.equal((await stat(join(home, '.ssh'))).mode & 0o777, 0o700)
 
     const again = await prepareHostKeyCheck('192.0.2.7', 2200, ['ssh-ed25519'], path)
-    assert.equal((await again.verify(ED_A)).status, 'match')
-    assert.equal((await again.verify(ED_B)).status, 'changed')
+    assert.equal(again.verify(ED_A).status, 'match')
+    assert.equal(again.verify(ED_B).status, 'changed')
     assert.equal((await readFile(path, 'utf8')).split('\n').filter(Boolean).length, 1)
 
     // Appending to a file without a trailing newline keeps lines separate.
@@ -239,10 +243,15 @@ async function startServer(mode: AuthMode): Promise<{
   }
 }
 
+// A fake `ssh` without configuration first on PATH: the plugin asks `ssh -G` for host key settings,
+// and the real one would read the real ~/.ssh/config.
+const fakeSsh = await installFakeSsh()
+after(() => fakeSsh.cleanup())
+
 /** Runs `fn` with HOME (and so ~/.ssh/known_hosts) pointing at a fresh temp dir; the real ~/.ssh is never touched. */
 async function withTempHome(fn: (home: string) => Promise<void>, extraEnv: Record<string, string | undefined> = {}): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), 'sftp-bridge-hk-home-'))
-  const env = { HOME: home, SSH_AUTH_SOCK: undefined, ...extraEnv }
+  const env = { HOME: home, SSH_AUTH_SOCK: undefined, ...fakeSsh.env, ...extraEnv }
   const saved: Record<string, string | undefined> = {}
   for (const [k, v] of Object.entries(env)) {
     saved[k] = process.env[k]

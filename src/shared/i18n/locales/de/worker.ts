@@ -52,6 +52,7 @@ export default {
   'worker.hosts.sshConfig': 'SSH-Konfiguration',
   'worker.hosts.sshConfigWithHost': 'SSH-Konfiguration ({host})',
   'worker.hosts.manual': 'Manuell ({user}@{host})',
+  'worker.hosts.manualNoUser': 'Manuell ({host})',
 
   'worker.side.local': 'Lokal',
 
@@ -95,6 +96,8 @@ export default {
     'Der Host-Schlüssel von {host} hat sich geändert und passt nicht mehr zu deiner known_hosts-Datei. Jemand könnte die Verbindung abfangen (Man-in-the-Middle-Angriff), deshalb wurde die Verbindung abgelehnt. Prüfe den neuen Schlüssel mit dem Administrator des Servers und aktualisiere dann known_hosts.',
   'worker.ssh.hostKeyRevoked': 'Der Host-Schlüssel von {host} ist in deiner known_hosts-Datei als widerrufen markiert. Die Verbindung wurde abgelehnt.',
   'worker.ssh.hostKeyVerificationFailed': 'Der Host-Schlüssel von {host} konnte nicht geprüft werden, deshalb wurde die Verbindung abgelehnt: {detail}',
+  'worker.ssh.hostKeyUnknownStrict':
+    'Der Host-Schlüssel von {host} steht nicht in deiner known_hosts-Datei, und deine SSH-Konfiguration (StrictHostKeyChecking yes) erlaubt nicht, neue Host-Schlüssel automatisch hinzuzufügen. Führe einmal „{command}“ in einem Terminal aus, prüfe den angezeigten Fingerprint und bestätige ihn; verbinde dich dann erneut.',
 
   'worker.tail.streamClosed': 'Stream beendet ({code})',
   'worker.tail.tailExited': 'tail beendet ({code})',

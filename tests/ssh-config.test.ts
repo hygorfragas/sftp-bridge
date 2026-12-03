@@ -1,0 +1,520 @@
+import { generateKeyPairSync } from 'node:crypto'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { createServer } from 'node:net'
+import { tmpdir, userInfo } from 'node:os'
+import { join } from 'node:path'
+import { after } from 'node:test'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { Server as Ssh2ServerType, utils as Ssh2Utils } from 'ssh2'
+import '../src/protocol.ts'
+import { mergeDiscoveredHosts } from '../src/worker/host-discovery.ts'
+import { hostKeyDecision } from '../src/worker/known-hosts.ts'
+import { effectiveHostKeyPolicy, parseSshG, resolveSshConfig } from '../src/worker/ssh-config.ts'
+import * as workerMod from '../dist/worker.mjs'
+import { type FakeSsh, installFakeSsh } from './fake-ssh.ts'
+
+const require = createRequire(import.meta.url)
+const { Server: Ssh2Server, utils } = require('ssh2') as { Server: typeof Ssh2ServerType; utils: typeof Ssh2Utils }
+
+// Every test runs with a fake `ssh` first on PATH and HOME in a temp dir: the real ssh, the real
+// ~/.ssh and real hosts are never used.
+const fake: FakeSsh = await installFakeSsh()
+after(() => fake.cleanup())
+
+// ---------------------------------------------------------------- unit: ssh -G parsing and policy
+
+test('parseSshG reads user, StrictHostKeyChecking (as ssh -G prints it) and known_hosts files', () => {
+  const sample = (strict: string) =>
+    parseSshG(
+      [
+        'host example.invalid',
+        'user deploy',
+        'hostname example.invalid',
+        'port 2222',
+        `stricthostkeychecking ${strict}`,
+        'globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2',
+        'userknownhostsfile ~/.ssh/known_hosts /srv/kh2',
+        'identityfile ~/.ssh/id_ed25519'
+      ].join('\n')
+    )
+  const parsed = sample('accept-new')
+  assert.equal(parsed.user, 'deploy')
+  assert.equal(parsed.strictHostKeyChecking, 'accept-new')
+  assert.equal(parsed.userKnownHostsFiles.length, 2)
+  assert.ok(!parsed.userKnownHostsFiles[0].startsWith('~'), '~ is expanded')
+  assert.ok(parsed.userKnownHostsFiles[0].endsWith(join('.ssh', 'known_hosts')))
+  assert.equal(parsed.userKnownHostsFiles[1], '/srv/kh2')
+  assert.deepEqual(parsed.globalKnownHostsFiles, ['/etc/ssh/ssh_known_hosts', '/etc/ssh/ssh_known_hosts2'])
+  // ssh -G prints "yes" as "true" and "no"/"off" as "false".
+  assert.equal(sample('true').strictHostKeyChecking, 'yes')
+  assert.equal(sample('false').strictHostKeyChecking, 'no')
+  assert.equal(sample('ask').strictHostKeyChecking, 'ask')
+  assert.equal(parseSshG('').strictHostKeyChecking, undefined)
+  assert.equal(parseSshG('').user, undefined)
+})
+
+test('effective host key policy: yes and no are respected, ask becomes accept-new, an alias set to yes covers its fallbacks', () => {
+  assert.equal(effectiveHostKeyPolicy('yes'), 'yes')
+  assert.equal(effectiveHostKeyPolicy('accept-new'), 'accept-new')
+  assert.equal(effectiveHostKeyPolicy('no'), 'no')
+  assert.equal(effectiveHostKeyPolicy('ask'), 'accept-new')
+  assert.equal(effectiveHostKeyPolicy(undefined), 'accept-new')
+  assert.equal(effectiveHostKeyPolicy('ask', 'yes'), 'yes')
+  assert.equal(effectiveHostKeyPolicy('no', 'yes'), 'yes')
+  assert.equal(effectiveHostKeyPolicy('ask', 'no'), 'accept-new')
+})
+
+test('host key decision mirrors OpenSSH per StrictHostKeyChecking', () => {
+  const match = { status: 'match', line: 1 } as const
+  const unknown = { status: 'unknown' } as const
+  const changed = { status: 'changed', line: 1 } as const
+  const revoked = { status: 'revoked', line: 1 } as const
+  for (const policy of ['yes', 'accept-new', 'no'] as const) {
+    assert.deepEqual(hostKeyDecision(match, policy, true), { accept: true, record: false })
+  }
+  assert.deepEqual(hostKeyDecision(unknown, 'yes', false), { accept: false, reason: 'unknown' })
+  assert.deepEqual(hostKeyDecision(unknown, 'accept-new', false), { accept: true, record: true })
+  assert.deepEqual(hostKeyDecision(unknown, 'no', false), { accept: true, record: true })
+  assert.deepEqual(hostKeyDecision(changed, 'accept-new', false), { accept: false, reason: 'changed' })
+  assert.deepEqual(hostKeyDecision(revoked, 'yes', false), { accept: false, reason: 'revoked' })
+  // "no": OpenSSH continues to a changed/revoked key but without password authentication.
+  assert.deepEqual(hostKeyDecision(changed, 'no', false), { accept: true, record: false })
+  assert.deepEqual(hostKeyDecision(revoked, 'no', false), { accept: true, record: false })
+  assert.deepEqual(hostKeyDecision(changed, 'no', true), { accept: false, reason: 'changed' })
+})
+
+test('resolveSshConfig runs ssh -G with the connection options, caches per target, and yields null without ssh', async () => {
+  await withEnv({}, async () => {
+    await fake.setConfig('cache.invalid', ['user carol', 'stricthostkeychecking true'])
+    const first = await resolveSshConfig(['-p', '2222', '-l', 'carol'], 'cache.invalid')
+    assert.equal(first?.user, 'carol')
+    assert.equal(first?.strictHostKeyChecking, 'yes')
+    await resolveSshConfig(['-p', '2222', '-l', 'carol'], 'cache.invalid')
+    const gCalls = (await fake.calls()).filter((c) => c[0] === '-G')
+    assert.deepEqual(gCalls, [['-G', '-p', '2222', '-l', 'carol', 'cache.invalid']], 'one ssh -G call per target')
+  })
+  const emptyBin = await mkdtemp(join(tmpdir(), 'sftp-bridge-no-ssh-'))
+  try {
+    await withEnv({ PATH: emptyBin }, async () => {
+      assert.equal(await resolveSshConfig([], 'no-ssh.invalid'), null)
+    })
+  } finally {
+    await rm(emptyBin, { recursive: true, force: true })
+  }
+})
+
+test('saved OpenSSH-mode hosts never contribute the hidden default username; typed usernames are kept', () => {
+  const hosts = mergeDiscoveredHosts({
+    orcaHosts: [],
+    orcaEnvs: [],
+    sshConfigHosts: [],
+    savedBindings: [
+      // Older versions stored "root" for OpenSSH-mode hosts, whose dialog has no username field.
+      { id: 'manual:a', name: 'alias-host', hostname: 'alias-host', username: 'root', authMethod: 'openssh', sshAlias: 'alias-host' },
+      { id: 'manual:b', name: 'typed', hostname: '192.0.2.5', username: 'deploy', authMethod: 'agent' },
+      { id: 'manual:c', name: 'empty', hostname: '192.0.2.6', username: '', authMethod: 'password' }
+    ]
+  })
+  const byId = (id: string) => hosts.find((h) => h.id === id)
+  assert.equal(byId('manual:a')?.username, undefined)
+  assert.equal(byId('manual:b')?.username, 'deploy')
+  assert.equal(byId('manual:c')?.username, undefined)
+  assert.ok(!byId('manual:c')?.sourceLabel.includes('@'), 'no "@host" label without a user')
+})
+
+// ---------------------------------------------------------------- end to end through the built worker
+
+/** Sets env vars (HOME in a fresh temp dir, the fake ssh on PATH) for the duration of `fn`. */
+async function withEnv(extra: Record<string, string | undefined>, fn: (home: string) => Promise<void>): Promise<void> {
+  const home = await mkdtemp(join(tmpdir(), 'sftp-bridge-cfg-home-'))
+  const env: Record<string, string | undefined> = {
+    HOME: home,
+    SSH_AUTH_SOCK: undefined,
+    ORCA_CLI_COMMAND: undefined,
+    ...fake.env,
+    ...extra
+  }
+  const saved: Record<string, string | undefined> = {}
+  for (const [k, v] of Object.entries(env)) {
+    saved[k] = process.env[k]
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  await fake.clearCalls()
+  try {
+    await fn(home)
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    await rm(home, { recursive: true, force: true })
+    await rm(fake.configDir, { recursive: true, force: true })
+    await mkdir(fake.configDir)
+    await fake.setConnectStderr(null)
+  }
+}
+
+async function withWorker(fn: (worker: Awaited<ReturnType<typeof mount>>) => Promise<void>): Promise<void> {
+  const worker = await mount()
+  try {
+    await fn(worker)
+  } finally {
+    await worker.request('connection.disconnect', {}).catch(() => undefined)
+    await worker.deactivate()
+  }
+}
+
+function mount() {
+  return mountWorker(workerMod, {
+    host: mockHost({ results: { 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true } } })
+  })
+}
+
+// The worker caches `ssh -G` per target and port for its process lifetime, so every test uses
+// ports no earlier test in this file used.
+const usedPorts = new Set<number>()
+
+/** A local port nothing listens on, so connection attempts fail at once. */
+async function closedPort(): Promise<number> {
+  for (;;) {
+    const server = createServer()
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()))
+    const { port } = server.address() as { port: number }
+    await new Promise<void>((res) => server.close(() => res()))
+    if (!usedPorts.has(port)) {
+      usedPorts.add(port)
+      return port
+    }
+  }
+}
+
+/** Minimal ssh2 server that accepts any (or only password) authentication and records user names. */
+async function startServer(mode: 'any' | 'password'): Promise<{
+  port: number
+  password: string
+  hostKeyLine: (name: string) => string
+  usernames: string[]
+  authAttempts: () => number
+  close: () => Promise<void>
+}> {
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+    publicKeyEncoding: { type: 'pkcs1', format: 'pem' }
+  })
+  const parsed = utils.parseKey(privateKey)
+  if (parsed instanceof Error) throw parsed
+  const publicBlob = parsed.getPublicSSH()
+  const password = 'ssh-config-test-pass'
+  const usernames: string[] = []
+  let authAttempts = 0
+  const clients = new Set<{ end: () => void }>()
+  const server = new Ssh2Server({ hostKeys: [privateKey] }, (client) => {
+    clients.add(client)
+    client.on('close', () => clients.delete(client))
+    client.on('authentication', (ctx) => {
+      authAttempts++
+      if (!usernames.includes(ctx.username)) usernames.push(ctx.username)
+      if (mode === 'any') return ctx.accept()
+      if (ctx.method === 'password' && ctx.password === password) return ctx.accept()
+      return ctx.reject(['password'])
+    })
+    client.on('ready', () => {
+      client.on('session', (accept) => {
+        accept().on('sftp', (acceptSftp) => {
+          const sftp = acceptSftp()
+          const dirAttrs = { mode: 0o040755, size: 0, uid: 0, gid: 0, atime: 0, mtime: 0 }
+          sftp.on('REALPATH', (reqId) => sftp.name(reqId, [{ filename: '/home', longname: '/home', attrs: dirAttrs }]))
+          sftp.on('STAT', (reqId) => sftp.attrs(reqId, dirAttrs))
+          sftp.on('LSTAT', (reqId) => sftp.attrs(reqId, dirAttrs))
+          sftp.on('OPENDIR', (reqId) => sftp.handle(reqId, Buffer.from('d')))
+          sftp.on('READDIR', (reqId) => sftp.status(reqId, 1 /* EOF */))
+          sftp.on('CLOSE', (reqId) => sftp.status(reqId, 0 /* OK */))
+        })
+      })
+    })
+    client.on('error', () => undefined)
+  })
+  for (;;) {
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()))
+    const { port } = server.address() as { port: number }
+    if (!usedPorts.has(port)) break
+    await new Promise<void>((res) => server.close(() => res()))
+  }
+  usedPorts.add((server.address() as { port: number }).port)
+  return {
+    port: (server.address() as { port: number }).port,
+    password,
+    hostKeyLine: (name) => `${name} ssh-rsa ${publicBlob.toString('base64')}`,
+    usernames,
+    authAttempts: () => authAttempts,
+    close: () =>
+      new Promise<void>((res) => {
+        for (const c of clients) c.end()
+        server.close(() => res())
+      })
+  }
+}
+
+const connectionCalls = async (): Promise<string[][]> => (await fake.calls()).filter((c) => c[0] !== '-G')
+const targetOf = (call: string[]): string => call[call.indexOf('-s') - 1]
+const strictOption = (call: string[]): string | undefined =>
+  call.find((arg) => arg.startsWith('StrictHostKeyChecking='))
+
+test('E2E OpenSSH: the user\'s StrictHostKeyChecking is respected; accept-new is only added for "ask" or an unreadable config', async () => {
+  const cases: Array<{ printed: string | null; expected: string | undefined }> = [
+    { printed: 'true', expected: undefined },
+    { printed: 'accept-new', expected: undefined },
+    { printed: 'false', expected: undefined },
+    { printed: 'ask', expected: 'StrictHostKeyChecking=accept-new' },
+    { printed: null, expected: 'StrictHostKeyChecking=accept-new' }
+  ]
+  for (const { printed, expected } of cases) {
+    await withEnv({}, async () => {
+      const port = await closedPort()
+      if (printed) await fake.setConfig('default', ['user tester', `stricthostkeychecking ${printed}`])
+      await withWorker(async (worker) => {
+        const saved = await worker.request('hosts.save', {
+          name: `Policy ${printed}`,
+          hostname: '127.0.0.1',
+          port,
+          username: 'tester',
+          authMethod: 'agent'
+        })
+        await assert.rejects(() => worker.request('connection.connect', { hostId: saved.host.id }))
+      })
+      const calls = await connectionCalls()
+      assert.equal(calls.length, 1, `one OpenSSH attempt (${printed})`)
+      assert.equal(targetOf(calls[0]), 'tester@127.0.0.1')
+      assert.equal(strictOption(calls[0]), expected, `StrictHostKeyChecking option for "${printed}"`)
+      // ssh -G saw the same options and target as the real invocation.
+      const gCall = (await fake.calls()).find((c) => c[0] === '-G' && c[c.length - 1] === 'tester@127.0.0.1')
+      assert.ok(gCall, 'ssh -G was asked for the exact target')
+      const withoutStrict = calls[0].filter((a, i, arr) => a !== expected && !(a === '-o' && arr[i + 1] === expected))
+      assert.deepEqual(gCall.slice(1), withoutStrict.slice(0, withoutStrict.indexOf('-s')))
+    })
+  }
+})
+
+test('E2E OpenSSH: StrictHostKeyChecking yes refusing an unknown host reports how to add the key in a terminal', async () => {
+  await withEnv({}, async () => {
+    const port = await closedPort()
+    await fake.setConfig('default', ['user tester', 'stricthostkeychecking true'])
+    await fake.setConnectStderr(
+      'No ED25519 host key is known for 127.0.0.1 and you have requested strict checking.\r\nHost key verification failed.\r\n'
+    )
+    await withWorker(async (worker) => {
+      const saved = await worker.request('hosts.save', {
+        name: 'Strict',
+        hostname: '127.0.0.1',
+        port,
+        username: 'tester',
+        authMethod: 'agent'
+      })
+      await assert.rejects(
+        () => worker.request('connection.connect', { hostId: saved.host.id }),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message.includes('StrictHostKeyChecking yes') &&
+          err.message.includes(`ssh -o StrictHostKeyChecking=ask -p ${port} tester@127.0.0.1`)
+      )
+    })
+  })
+})
+
+test('E2E ssh2: StrictHostKeyChecking yes rejects an unknown host before authenticating and records nothing', async () => {
+  const srv = await startServer('password')
+  try {
+    await withEnv({}, async (home) => {
+      const kh1 = join(home, '.ssh', 'known_hosts')
+      const kh2 = join(home, '.ssh', 'known_hosts2')
+      await fake.setConfig('default', ['user tester', 'stricthostkeychecking true', `userknownhostsfile ${kh1} ${kh2}`])
+      await withWorker(async (worker) => {
+        const saved = await worker.request('hosts.save', {
+          name: 'Strict ssh2',
+          hostname: '127.0.0.1',
+          port: srv.port,
+          username: 'tester',
+          authMethod: 'password',
+          password: srv.password
+        })
+        await assert.rejects(
+          () => worker.request('connection.connect', { hostId: saved.host.id }),
+          (err: unknown) =>
+            err instanceof Error &&
+            err.message.includes(`[127.0.0.1]:${srv.port}`) &&
+            err.message.includes(`ssh -o StrictHostKeyChecking=ask -p ${srv.port} tester@127.0.0.1`)
+        )
+        assert.equal(srv.authAttempts(), 0, 'no credentials reach an unverified host')
+        await assert.rejects(() => stat(join(home, '.ssh')), /ENOENT/)
+
+        // Once the key is recorded (in any UserKnownHostsFile), the host connects.
+        await mkdir(join(home, '.ssh'), { mode: 0o700 })
+        await writeFile(kh2, `${srv.hostKeyLine(`[127.0.0.1]:${srv.port}`)}\n`)
+        const res = await worker.request('connection.connect', { hostId: saved.host.id, forceReconnect: true })
+        assert.equal(res.connection.transportMode, 'ssh2-sftp')
+        await assert.rejects(() => stat(kh1), /ENOENT/)
+      })
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('E2E ssh2: new keys go to the first UserKnownHostsFile from ssh -G', async () => {
+  const srv = await startServer('password')
+  try {
+    await withEnv({}, async (home) => {
+      const custom = join(home, 'custom', 'known_hosts')
+      await fake.setConfig('default', ['user tester', 'stricthostkeychecking ask', `userknownhostsfile ${custom}`])
+      await withWorker(async (worker) => {
+        const saved = await worker.request('hosts.save', {
+          name: 'Custom file',
+          hostname: '127.0.0.1',
+          port: srv.port,
+          username: 'tester',
+          authMethod: 'password',
+          password: srv.password
+        })
+        await worker.request('connection.connect', { hostId: saved.host.id })
+      })
+      assert.equal(await readFile(custom, 'utf8'), `${srv.hostKeyLine(`[127.0.0.1]:${srv.port}`)}\n`)
+      await assert.rejects(() => stat(join(home, '.ssh', 'known_hosts')), /ENOENT/)
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('E2E ssh2: StrictHostKeyChecking no accepts a changed key only without password authentication, like OpenSSH', async () => {
+  for (const authMethod of ['password', 'agent'] as const) {
+    const srv = await startServer(authMethod === 'password' ? 'password' : 'any')
+    try {
+      await withEnv({}, async (home) => {
+        const kh = join(home, '.ssh', 'known_hosts')
+        const otherKey = generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'der' })
+        const otherBlob = Buffer.concat([
+          Buffer.from([0, 0, 0, 11]),
+          Buffer.from('ssh-ed25519'),
+          Buffer.from([0, 0, 0, 32]),
+          otherKey.subarray(otherKey.length - 32)
+        ])
+        const recorded = `[127.0.0.1]:${srv.port} ssh-ed25519 ${otherBlob.toString('base64')}\n`
+        await mkdir(join(home, '.ssh'), { mode: 0o700 })
+        await writeFile(kh, recorded)
+        await fake.setConfig('default', ['user tester', 'stricthostkeychecking false', `userknownhostsfile ${kh}`])
+        await withWorker(async (worker) => {
+          const saved = await worker.request('hosts.save', {
+            name: `No ${authMethod}`,
+            hostname: '127.0.0.1',
+            port: srv.port,
+            username: 'tester',
+            authMethod,
+            password: authMethod === 'password' ? srv.password : undefined
+          })
+          if (authMethod === 'password') {
+            await assert.rejects(() => worker.request('connection.connect', { hostId: saved.host.id }), /man-in-the-middle/i)
+            assert.equal(srv.authAttempts(), 0, 'the password never reaches a host with a changed key')
+          } else {
+            const res = await worker.request('connection.connect', { hostId: saved.host.id })
+            assert.equal(res.connection.transportMode, 'ssh2-sftp')
+          }
+        })
+        assert.equal(await readFile(kh, 'utf8'), recorded, 'a changed key is never written')
+      })
+    } finally {
+      await srv.close()
+    }
+  }
+})
+
+test('E2E: a host without username logs in only as the user from ssh -G, never as root', async () => {
+  const srv = await startServer('any')
+  try {
+    await withEnv({}, async () => {
+      await fake.setConfig('default', ['user alice-cfg', 'stricthostkeychecking accept-new'])
+      await withWorker(async (worker) => {
+        const saved = await worker.request('hosts.save', {
+          name: 'No user',
+          hostname: '127.0.0.1',
+          port: srv.port,
+          username: '',
+          authMethod: 'agent'
+        })
+        const res = await worker.request('connection.connect', { hostId: saved.host.id })
+        assert.equal(res.connection.transportMode, 'ssh2-sftp')
+      })
+      const targets = (await connectionCalls()).map(targetOf)
+      assert.deepEqual(targets, ['alice-cfg@127.0.0.1'])
+      assert.deepEqual(srv.usernames, ['alice-cfg'])
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('E2E: without a usable ssh configuration the local account name is used, never root', async () => {
+  const srv = await startServer('any')
+  const localUser = userInfo().username
+  try {
+    await withEnv({}, async () => {
+      // No ssh -G configuration: the fake fails like an unusable ssh.
+      await withWorker(async (worker) => {
+        const saved = await worker.request('hosts.save', {
+          name: 'No user, no config',
+          hostname: '127.0.0.1',
+          port: srv.port,
+          username: '',
+          authMethod: 'agent'
+        })
+        await worker.request('connection.connect', { hostId: saved.host.id })
+      })
+      assert.deepEqual((await connectionCalls()).map(targetOf), [`${localUser}@127.0.0.1`])
+      assert.deepEqual(srv.usernames, [localUser])
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('E2E: an Orca VPN server without username tries one login name (from its alias) and inherits the alias\'s strict checking', async () => {
+  const port = await closedPort()
+  const orcaDir = await mkdtemp(join(tmpdir(), 'sftp-bridge-fake-orca-'))
+  try {
+    // Fake Orca CLI: one connected Remote Server reachable over a VPN IP.
+    const orcaCli = join(orcaDir, 'orca')
+    await writeFile(join(orcaDir, 'hosts.json'), JSON.stringify({
+      ok: true,
+      result: { hosts: [{ kind: 'environment', name: 'vpn-box', id: 'env-1', connected: true }] }
+    }))
+    await writeFile(join(orcaDir, 'envs.json'), JSON.stringify({
+      ok: true,
+      result: { environments: [{ id: 'env-1', name: 'vpn-box', endpoints: [{ id: 'w', kind: 'websocket', endpoint: 'ws://127.0.0.2:6768' }] }] }
+    }))
+    await writeFile(
+      orcaCli,
+      `#!/bin/sh\ncase "$1 $2" in\n  "host list") cat "${orcaDir}/hosts.json" ;;\n  "environment list") cat "${orcaDir}/envs.json" ;;\n  *) exit 1 ;;\nesac\n`
+    )
+    await chmod(orcaCli, 0o755)
+
+    await withEnv({ ORCA_CLI_COMMAND: orcaCli }, async (home) => {
+      // The alias in ~/.ssh/config names no User; ssh -G resolves it (here: "bob").
+      await mkdir(join(home, '.ssh'), { mode: 0o700 })
+      await writeFile(join(home, '.ssh', 'config'), `Host vpn-box\n  HostName 127.0.0.2\n  Port ${port}\n`)
+      await fake.setConfig('vpn-box', ['user bob', 'stricthostkeychecking true'])
+      await fake.setConfig('default', ['user bob', 'stricthostkeychecking ask'])
+      await withWorker(async (worker) => {
+        await assert.rejects(() => worker.request('connection.connect', { hostId: 'orca-env:env-1' }))
+      })
+      const calls = await connectionCalls()
+      assert.deepEqual(calls.map(targetOf), ['bob@127.0.0.2', 'vpn-box'])
+      // The VPN IP itself is "ask", but the host is strict under its alias.
+      assert.equal(strictOption(calls[0]), 'StrictHostKeyChecking=yes')
+      assert.equal(strictOption(calls[1]), undefined)
+    })
+  } finally {
+    await rm(orcaDir, { recursive: true, force: true })
+  }
+})

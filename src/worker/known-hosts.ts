@@ -2,16 +2,18 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { appendFile, mkdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import type { HostKeyPolicy } from './ssh-config.ts'
 
 /**
- * Host key verification against the user's OpenSSH known_hosts file, for the pure-JS ssh2 path.
+ * Host key verification against the user's OpenSSH known_hosts files, for the pure-JS ssh2 path.
  *
- * Policy (mirrors the OpenSSH path's `StrictHostKeyChecking=accept-new`, but never lets a known
- * host switch to an unrecorded key):
- * - key listed for the host            -> accept
- * - key listed as `@revoked`           -> reject
- * - host listed, key not among its keys -> reject (changed key, possible man-in-the-middle)
- * - host not listed                    -> accept and append the key
+ * The verdict (`checkHostKey`) is turned into a decision by `hostKeyDecision`, which mirrors
+ * OpenSSH's `StrictHostKeyChecking` (see ssh_config(5) and sshconnect.c):
+ * - key listed for the host                       -> accept
+ * - host not listed: `yes` -> reject; `accept-new`/`no` -> accept and record the key
+ * - known host with another key, or key `@revoked`: `yes`/`accept-new` -> reject;
+ *   `no` -> OpenSSH continues but disables password and keyboard-interactive authentication, so
+ *   the plugin accepts only when it does not authenticate with a password, and records nothing.
  */
 
 const DEFAULT_SSH_PORT = 22
@@ -182,39 +184,72 @@ export async function appendKnownHost(path: string, name: string, keyBlob: Buffe
   await appendFile(path, `${prefix}${name} ${keyType} ${keyBlob.toString('base64')}\n`, { mode: 0o600 })
 }
 
+export type HostKeyDecision =
+  | { accept: true; record: boolean }
+  | { accept: false; reason: 'unknown' | 'changed' | 'revoked' }
+
+/** Applies the effective `StrictHostKeyChecking` policy to a verdict (see the header comment). */
+export function hostKeyDecision(verdict: HostKeyVerdict, policy: HostKeyPolicy, passwordAuth: boolean): HostKeyDecision {
+  switch (verdict.status) {
+    case 'match':
+      return { accept: true, record: false }
+    case 'unknown':
+      return policy === 'yes' ? { accept: false, reason: 'unknown' } : { accept: true, record: true }
+    default:
+      if (policy === 'no' && !passwordAuth) return { accept: true, record: false }
+      return { accept: false, reason: verdict.status }
+  }
+}
+
 export interface HostKeyCheck {
   /** Name as looked up in known_hosts (`host` or `[host]:port`). */
   name: string
+  /** File new keys are recorded in (the first `UserKnownHostsFile`). */
   path: string
   /** Host key algorithms to offer, known key types first. */
   serverHostKeyAlgorithms: string[]
-  /** Checks the presented key; appends it when the host is unknown. */
-  verify(keyBlob: Buffer): Promise<HostKeyVerdict>
+  /** Checks the presented key against all known_hosts files. */
+  verify(keyBlob: Buffer): HostKeyVerdict
+  /** Records the key for this host in `path`. */
+  record(keyBlob: Buffer): Promise<void>
 }
 
+/**
+ * Reads the known_hosts files for a connection. `files` lists every file to look keys up in
+ * (user files first, then global ones); new keys go to the first one, like OpenSSH.
+ */
 export async function prepareHostKeyCheck(
   host: string,
   port: number,
   availableAlgorithms: readonly string[],
-  path: string = defaultKnownHostsPath()
+  files: string | readonly string[] = defaultKnownHostsPath()
 ): Promise<HostKeyCheck> {
+  const paths = typeof files === 'string' ? [files] : files.length ? [...files] : [defaultKnownHostsPath()]
   const name = knownHostsName(host, port)
-  const entries = parseKnownHosts(await readKnownHosts(path))
+  const entries: KnownHostEntry[] = []
+  for (const file of paths) {
+    let text = ''
+    try {
+      text = await readKnownHosts(file)
+    } catch (err) {
+      // An unreadable additional file (e.g. a global one without permission) only lacks entries,
+      // as in OpenSSH; the file new keys are written to must be readable.
+      if (file === paths[0]) throw err
+    }
+    entries.push(...parseKnownHosts(text))
+  }
   return {
     name,
-    path,
+    path: paths[0],
     serverHostKeyAlgorithms: orderHostKeyAlgorithms(knownKeyTypes(entries, name), availableAlgorithms),
-    async verify(keyBlob) {
-      const verdict = checkHostKey(entries, name, keyBlob)
-      if (verdict.status === 'unknown') {
-        try {
-          await appendKnownHost(path, name, keyBlob)
-        } catch {
-          // Like OpenSSH ("Failed to add the host to the list of known hosts"), a key that
-          // cannot be recorded does not block a first connection.
-        }
+    verify: (keyBlob) => checkHostKey(entries, name, keyBlob),
+    async record(keyBlob) {
+      try {
+        await appendKnownHost(paths[0], name, keyBlob)
+      } catch {
+        // Like OpenSSH ("Failed to add the host to the list of known hosts"), a key that
+        // cannot be recorded does not block a first connection.
       }
-      return verdict
     }
   }
 }

@@ -52,6 +52,7 @@ export default {
   'worker.hosts.sshConfig': 'Configuración SSH',
   'worker.hosts.sshConfigWithHost': 'Configuración SSH ({host})',
   'worker.hosts.manual': 'Manual ({user}@{host})',
+  'worker.hosts.manualNoUser': 'Manual ({host})',
 
   'worker.side.local': 'Local',
 
@@ -96,6 +97,8 @@ export default {
     'La clave del host {host} ha cambiado y ya no coincide con tu archivo known_hosts. Alguien podría estar interceptando la conexión (ataque man-in-the-middle), así que se rechazó la conexión. Confirma la nueva clave con el administrador del servidor y luego actualiza known_hosts.',
   'worker.ssh.hostKeyRevoked': 'La clave del host {host} está marcada como revocada en tu archivo known_hosts. Se rechazó la conexión.',
   'worker.ssh.hostKeyVerificationFailed': 'No se pudo verificar la clave del host {host}, así que se rechazó la conexión: {detail}',
+  'worker.ssh.hostKeyUnknownStrict':
+    'La clave del host {host} no está en tu archivo known_hosts y tu configuración de SSH (StrictHostKeyChecking yes) no permite añadir claves nuevas automáticamente. Ejecuta una vez "{command}" en una terminal, comprueba la huella que muestra y confírmala; luego vuelve a conectarte.',
 
   'worker.tail.streamClosed': 'Flujo cerrado ({code})',
   'worker.tail.tailExited': 'tail finalizó ({code})',
