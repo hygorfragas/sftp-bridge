@@ -71,6 +71,7 @@ export default {
   'worker.error.invalidFolderName': 'Ungültiger Ordnername.',
   'worker.error.invalidFileName': 'Ungültiger Dateiname.',
   'worker.error.invalidNewName': 'Ungültiger neuer Name.',
+  'worker.error.unsafeTargetName': '„{name}“ abgelehnt: Dieser Name würde außerhalb des Zielordners schreiben.',
   'worker.error.deleteRootBlocked': 'Aus Sicherheitsgründen blockiert: „/“ darf nicht gelöscht werden.',
   'worker.error.deletePathBlocked': 'Aus Sicherheitsgründen blockiert für diesen Pfad: {path}',
   'worker.error.invalidMode': 'Ungültige Berechtigungen. Nutze das Oktalformat, z. B. 644 oder 755.',

@@ -16,6 +16,7 @@ import {
   isLogFilename,
   isMarkdownFile,
   isPreviewableImage,
+  isSafeEntryName,
   looksBinary,
   posixBasename,
   posixDirname,
@@ -728,7 +729,10 @@ export class SshSftpTransport implements RemoteTransport {
 
     const entries: FileEntry[] = []
     for (const item of rawList) {
-      if (item.filename === '.' || item.filename === '..') continue
+      // Server-supplied names are untrusted. Skip `.`/`..` and anything that is not a single path
+      // segment (`/`, NUL, empty): such a name cannot exist on a sane server, and joining it into a
+      // download target would escape the folder the user chose.
+      if (!isSafeEntryName(item.filename)) continue
       const fullPath = posixJoin(resolved, item.filename)
       const isSymlink = isLinkMode(item.attrs.mode)
       let isDirectory = isDirMode(item.attrs.mode)
@@ -1049,6 +1053,8 @@ export class SshSftpTransport implements RemoteTransport {
     const results: SearchResultEntry[] = []
     for (const fullPath of slice) {
       const name = posixBasename(fullPath)
+      // `find` output comes from the server; drop lines that do not end in a usable file name.
+      if (!isSafeEntryName(name)) continue
       const rel = fullPath.startsWith(`${root}/`) ? fullPath.slice(root.length + 1) : fullPath
       let isDirectory = false
       try {
