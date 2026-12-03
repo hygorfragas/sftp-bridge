@@ -24,7 +24,10 @@ export interface RemoteTransport {
   mkdirRecursive(remotePath: string): Promise<void>
   createFile(parentPath: string, name: string, content?: string): Promise<string>
   rename(oldPath: string, newName: string): Promise<string>
-  renameExact(oldPath: string, newPath: string): Promise<void>
+  /** Rename that fails with AlreadyExistsError instead of replacing an existing entry. */
+  renameNoOverwrite(oldPath: string, newPath: string): Promise<void>
+  /** Rename that replaces an existing file; only for an overwrite the user already confirmed. */
+  renameOverwrite(oldPath: string, newPath: string): Promise<void>
   deletePaths(paths: string[]): Promise<number>
   chmod(remotePath: string, modeStr: string): Promise<void>
   readText(remotePath: string, maxBytes: number, forceText?: boolean): Promise<EditorFilePayload>
@@ -51,5 +54,7 @@ export interface RemoteTransport {
 export const SFTP_OPEN_FLAGS = {
   READ: 0x00000001,
   WRITE_CREATE_TRUNC: 0x00000002 | 0x00000008 | 0x00000010,
-  WRITE_CREATE_RESUME: 0x00000002 | 0x00000008
+  WRITE_CREATE_RESUME: 0x00000002 | 0x00000008,
+  /** WRITE | CREAT | EXCL: fails when the file already exists */
+  WRITE_CREATE_EXCL: 0x00000002 | 0x00000008 | 0x00000020
 } as const

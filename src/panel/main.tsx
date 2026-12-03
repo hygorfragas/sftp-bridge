@@ -1930,20 +1930,15 @@ function App() {
           file={editorState.file}
           onSave={async (nextContent) => {
             const { file, paneId } = editorState
-            const res = await requestWorker('editor.write', {
+            // Leave editorState.file as loaded: a new payload would make the editor reload its text
+            // and drop what the user typed while this save ran.
+            await requestWorker('editor.write', {
               side: file.side,
               path: file.path,
               content: nextContent,
-              hostId: file.hostId
+              hostId: file.hostId,
+              lineEnding: file.lineEnding
             })
-            setEditorState((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    file: { ...prev.file, content: nextContent, mtimeMs: res.mtimeMs, size: res.size }
-                  }
-                : null
-            )
             notify(t('app.editor.saved', { name: file.name }))
             void refreshPane(paneId)
           }}

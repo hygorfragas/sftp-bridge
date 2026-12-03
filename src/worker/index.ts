@@ -5,6 +5,7 @@ import '../protocol.ts'
 import { setLocale, t } from '../shared/i18n/index.ts'
 import { computeLineDiff } from '../shared/diff.ts'
 import {
+  applyLineEnding,
   getImageMimeType,
   looksBinary,
   posixBasename,
@@ -45,6 +46,7 @@ import {
   startLocalTail,
   writeLocalText
 } from './local-fs.ts'
+import { backupRemoteBeforeOverwrite } from './no-overwrite.ts'
 import { type RemoteTransport, SFTP_OPEN_FLAGS, SshSftpTransport } from './ssh-sftp-client.ts'
 import { TransferManager } from './transfer-manager.ts'
 import type { TailHandle } from './transport-types.ts'
@@ -440,6 +442,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       .catch(() => undefined)
   }
 
+  /** Connects in flight per host; concurrent callers share one instead of each opening a session. */
+  const pendingConnects = new Map<string, Promise<RemoteTransport>>()
+
   async function getOrConnectTransport(hostId: string, forceReconnect = false): Promise<RemoteTransport> {
     if (forceReconnect) {
       const old = transports.get(hostId)
@@ -452,22 +457,36 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (existing && existing.isAlive) return existing
     }
 
-    const profile = await getHostProfile(hostId)
-    if (profile.needsSshBinding) {
-      const err = new Error(t('worker.error.needsSshBinding', { name: profile.name })) as Error & {
-        code?: string
+    // A connect that is already running yields a fresh session, which also satisfies a reconnect.
+    const inFlight = pendingConnects.get(hostId)
+    if (inFlight) return inFlight
+
+    const attempt = (async () => {
+      const profile = await getHostProfile(hostId)
+      if (profile.needsSshBinding) {
+        const err = new Error(t('worker.error.needsSshBinding', { name: profile.name })) as Error & {
+          code?: string
+        }
+        err.code = 'invalid_params'
+        throw err
       }
-      err.code = 'invalid_params'
-      throw err
+
+      const secret = profile.hasSecret
+        ? await orca.secrets.get(`${SECRET_PREFIX}${profile.id}`).catch(() => null)
+        : null
+
+      const transport = await SshSftpTransport.connect(profile, secret)
+      const previous = transports.get(hostId)
+      if (previous && previous !== transport) previous.destroy()
+      transports.set(hostId, transport)
+      return transport
+    })()
+    pendingConnects.set(hostId, attempt)
+    try {
+      return await attempt
+    } finally {
+      if (pendingConnects.get(hostId) === attempt) pendingConnects.delete(hostId)
     }
-
-    const secret = profile.hasSecret
-      ? await orca.secrets.get(`${SECRET_PREFIX}${profile.id}`).catch(() => null)
-      : null
-
-    const transport = await SshSftpTransport.connect(profile, secret)
-    transports.set(hostId, transport)
-    return transport
   }
 
   async function resolveActiveTransport(hostId?: string): Promise<RemoteTransport> {
@@ -911,21 +930,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { targetPath: up.targetPath, ok: true as const }
     }
     if (up.backupBeforeOverwrite) {
-      try {
-        await up.transport.stat(up.targetPath)
-        const bak = `${up.targetPath}.bak`
-        try {
-          await up.transport.stat(bak)
-          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-          await up.transport.renameExact(up.targetPath, `${up.targetPath}.${stamp}.bak`)
-        } catch {
-          await up.transport.renameExact(up.targetPath, bak)
-        }
-      } catch {
-        // target didn't exist yet
-      }
+      // A failed backup aborts here, so the target is never replaced without its backup
+      await backupRemoteBeforeOverwrite(up.transport, up.targetPath)
     }
-    await up.transport.renameExact(up.tempPath, up.targetPath)
+    await up.transport.renameOverwrite(up.tempPath, up.targetPath)
     return { targetPath: up.targetPath, ok: true as const }
   })
 
@@ -1043,7 +1051,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return transport.readText(path, maxBytes, forceText)
   })
 
-  handle('editor.write', async ({ side, path, content, hostId }) => {
+  handle('editor.write', async ({ side, path, content: editorContent, hostId, lineEnding }) => {
+    const content = lineEnding ? applyLineEnding(editorContent, lineEnding) : editorContent
     if (side === 'local') {
       return writeLocalText(path, content)
     }

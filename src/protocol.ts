@@ -8,6 +8,7 @@ import type {
   HostProfile,
   HostSftpState,
   ImagePreviewPayload,
+  LineEnding,
   PersistedSessionState,
   PluginUserSettings,
   SaveHostInput,
@@ -164,7 +165,8 @@ declare module 'orca' {
       output: EditorFilePayload
     }
     'editor.write': {
-      input: { side: Side; path: string; content: string; hostId?: string }
+      /** `lineEnding`: the one `editor.read` reported; `content` (LF) is written back with it. */
+      input: { side: Side; path: string; content: string; hostId?: string; lineEnding?: LineEnding }
       output: { mtimeMs: number; size: number }
     }
 
