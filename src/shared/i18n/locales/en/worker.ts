@@ -95,6 +95,10 @@ export default {
   'worker.ssh.closedBeforeReady': 'SSH connection closed before it was ready.',
   'worker.ssh.commandExitCode': 'Remote command failed with code {code}.',
   'worker.ssh.openFailed': 'Couldn\'t open SFTP on "{name}".',
+  'worker.ssh.hostKeyChanged':
+    'The host key of {host} has changed and no longer matches your known_hosts file. Someone may be intercepting the connection (man-in-the-middle attack), so the connection was refused. Check the new key with the server\'s administrator, then update known_hosts.',
+  'worker.ssh.hostKeyRevoked': 'The host key of {host} is marked as revoked in your known_hosts file. The connection was refused.',
+  'worker.ssh.hostKeyVerificationFailed': 'The host key of {host} could not be verified, so the connection was refused: {detail}',
 
   // Log tail
   'worker.tail.streamClosed': 'Stream closed ({code})',

@@ -92,6 +92,10 @@ export default {
   'worker.ssh.closedBeforeReady': 'Conexão SSH encerrada antes de ficar pronta.',
   'worker.ssh.commandExitCode': 'Comando remoto falhou com código {code}.',
   'worker.ssh.openFailed': 'Não foi possível abrir SFTP em "{name}".',
+  'worker.ssh.hostKeyChanged':
+    'A chave do host {host} mudou e não corresponde mais ao seu arquivo known_hosts. Alguém pode estar interceptando a conexão (ataque man-in-the-middle), por isso a conexão foi recusada. Confirme a nova chave com o administrador do servidor e depois atualize o known_hosts.',
+  'worker.ssh.hostKeyRevoked': 'A chave do host {host} está marcada como revogada no seu arquivo known_hosts. A conexão foi recusada.',
+  'worker.ssh.hostKeyVerificationFailed': 'Não foi possível verificar a chave do host {host}, por isso a conexão foi recusada: {detail}',
 
   'worker.tail.streamClosed': 'Stream encerrado ({code})',
   'worker.tail.tailExited': 'tail encerrado ({code})',

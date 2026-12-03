@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { after } from 'node:test'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { Server as Ssh2ServerType } from 'ssh2'
 import '../src/protocol.ts'
@@ -11,6 +12,12 @@ import * as workerMod from '../dist/worker.mjs'
 const require = createRequire(import.meta.url)
 const { Server: Ssh2Server } = require('ssh2') as { Server: typeof Ssh2ServerType }
 const { STATUS_CODE } = require('ssh2/lib/protocol/SFTP.js') as { STATUS_CODE: Record<string, number> }
+
+// The ssh2 transport records unknown hosts in ~/.ssh/known_hosts: point HOME at a temp dir so these
+// tests never read or write the real one (node:test runs each test file in its own process).
+const isolatedHome = await mkdtemp(join(tmpdir(), 'sftp-bridge-e2e-home-'))
+process.env.HOME = isolatedHome
+after(() => rm(isolatedHome, { recursive: true, force: true }))
 
 interface MemFile {
   data: Buffer

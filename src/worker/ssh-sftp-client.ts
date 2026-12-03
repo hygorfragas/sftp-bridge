@@ -2,10 +2,13 @@ import { type ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { Client as Ssh2Client, type ConnectConfig, type SFTPWrapper } from 'ssh2'
+import { Client as Ssh2Client, type ConnectConfig, type ServerHostKeyAlgorithm, type SFTPWrapper } from 'ssh2'
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore internal ssh2 SFTP protocol module (pure JS)
 import { SFTP as SftpProtocol } from 'ssh2/lib/protocol/SFTP.js'
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore internal ssh2 constants (pure JS): the host key algorithms ssh2 offers by default
+import { DEFAULT_SERVER_HOST_KEY } from 'ssh2/lib/protocol/constants.js'
 import {
   detectArchiveType,
   formatModeRwx,
@@ -28,6 +31,7 @@ import type {
   SearchResultEntry
 } from '../shared/types.ts'
 import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
+import { HostKeyVerificationError, prepareHostKeyCheck } from './known-hosts.ts'
 import { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS, type TailHandle } from './transport-types.ts'
 
 export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
@@ -170,6 +174,26 @@ function buildOpenSshCandidates(profile: HostProfile): OpenSshTarget[] {
 }
 
 /**
+ * Recognizes OpenSSH's host key verification failures (changed or revoked key, failed check), so
+ * the caller can refuse the connection instead of retrying it over ssh2.
+ */
+function openSshHostKeyError(target: string, stderrText: string): HostKeyVerificationError | null {
+  const host = target.includes('@') ? target.slice(target.lastIndexOf('@') + 1) : target
+  if (/REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(stderrText)) {
+    return new HostKeyVerificationError(t('worker.ssh.hostKeyChanged', { host }))
+  }
+  if (/REVOKED HOST KEY DETECTED/i.test(stderrText)) {
+    return new HostKeyVerificationError(t('worker.ssh.hostKeyRevoked', { host }))
+  }
+  if (/Host key verification failed/i.test(stderrText)) {
+    return new HostKeyVerificationError(
+      t('worker.ssh.hostKeyVerificationFailed', { host, detail: stderrText.trim() })
+    )
+  }
+  return null
+}
+
+/**
  * Opens an SFTP v3 binary channel directly over the local system OpenSSH client.
  * Inherits ~/.ssh/config, ProxyJump, ssh-agent, macOS Keychain, and active VPN routes.
  */
@@ -282,9 +306,14 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
         // ignore
       }
       if (!settled) {
-        const msg =
-          stderrText.trim() || t('worker.ssh.closedWithCode', { code: code ?? t('worker.ssh.unknownCode') })
-        fail(new Error(msg))
+        const hostKeyError = openSshHostKeyError(target, stderrText)
+        if (hostKeyError) {
+          fail(hostKeyError)
+        } else {
+          const msg =
+            stderrText.trim() || t('worker.ssh.closedWithCode', { code: code ?? t('worker.ssh.unknownCode') })
+          fail(new Error(msg))
+        }
       }
       for (const cb of closeListeners) cb()
     })
@@ -357,6 +386,13 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
   })
 }
 
+const PASSWORD_PROMPT = /pass(?:word|wort|phrase)|senha|contrase|mot de passe|wachtwoord|пароль/i
+
+/** A keyboard-interactive prompt that asks for the account password (hidden input, password wording). */
+function isPasswordPrompt(prompt: { prompt: string; echo?: boolean }): boolean {
+  return prompt.echo !== true && PASSWORD_PROMPT.test(prompt.prompt)
+}
+
 /** Direct pure-JS ssh2 connection (for manual password / privateKey + passphrase hosts). */
 async function createSsh2Session(
   profile: HostProfile,
@@ -371,12 +407,44 @@ async function createSsh2Session(
 }> {
   const client = new Ssh2Client()
   const host = hostOverride || profile.orcaVpnHost || profile.hostname || profile.sshAlias || profile.name
+  const port = profile.port || 22
+
+  // Verify the server's host key against ~/.ssh/known_hosts (accept-new, like the OpenSSH path).
+  const hostKeyCheck = await prepareHostKeyCheck(host, port, DEFAULT_SERVER_HOST_KEY as string[])
+  let hostKeyError: HostKeyVerificationError | null = null
+
   const config: ConnectConfig = {
     host,
-    port: profile.port || 22,
+    port,
     username: profile.username || 'root',
     readyTimeout: 15_000,
-    keepaliveInterval: 20_000
+    keepaliveInterval: 20_000,
+    algorithms: { serverHostKey: hostKeyCheck.serverHostKeyAlgorithms as ServerHostKeyAlgorithm[] },
+    hostVerifier: (key: Buffer, verify: (valid: boolean) => void): void => {
+      hostKeyCheck.verify(key).then(
+        (verdict) => {
+          if (verdict.status === 'match' || verdict.status === 'unknown') {
+            verify(true)
+            return
+          }
+          hostKeyError = new HostKeyVerificationError(
+            verdict.status === 'revoked'
+              ? t('worker.ssh.hostKeyRevoked', { host: hostKeyCheck.name })
+              : t('worker.ssh.hostKeyChanged', { host: hostKeyCheck.name })
+          )
+          verify(false)
+        },
+        (err: unknown) => {
+          hostKeyError = new HostKeyVerificationError(
+            t('worker.ssh.hostKeyVerificationFailed', {
+              host: hostKeyCheck.name,
+              detail: err instanceof Error ? err.message : String(err)
+            })
+          )
+          verify(false)
+        }
+      )
+    }
   }
 
   if (profile.authMethod === 'password') {
@@ -418,12 +486,14 @@ async function createSsh2Session(
     }
 
     client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => {
-      finish(prompts.map(() => secret || ''))
+      // Only a hidden password prompt gets the password; never hand it to OTP or other questions.
+      const password = profile.authMethod === 'password' ? secret || '' : ''
+      finish(prompts.map((p) => (password && isPasswordPrompt(p) ? password : '')))
     })
 
-    client.on('error', (err) => fail(err))
+    client.on('error', (err) => fail(hostKeyError ?? err))
     client.on('close', () => {
-      if (!settled) fail(new Error(t('worker.ssh.closedBeforeReady')))
+      if (!settled) fail(hostKeyError ?? new Error(t('worker.ssh.closedBeforeReady')))
       for (const cb of closeListeners) cb()
     })
 
@@ -588,6 +658,8 @@ export class SshSftpTransport implements RemoteTransport {
             ...session
           })
         } catch (err) {
+          // A host key OpenSSH refused must never be retried over another transport.
+          if (err instanceof HostKeyVerificationError) throw err
           lastError = err instanceof Error ? err : new Error(String(err))
         }
       }
@@ -608,6 +680,7 @@ export class SshSftpTransport implements RemoteTransport {
           ...session
         })
       } catch (err) {
+        if (err instanceof HostKeyVerificationError) throw err
         lastError = err instanceof Error ? err : new Error(String(err))
       }
     }
