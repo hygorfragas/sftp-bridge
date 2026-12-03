@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import '../protocol.ts'
 import { formatModeOctal, posixBasename, posixDirname, posixJoin } from '../shared/file-utils.ts'
 import { deduplicateHostsForDisplay } from '../shared/host-display.ts'
+import { getLocale, setLocale, t } from '../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
   BookmarkEntry,
@@ -211,10 +212,10 @@ function App() {
 
   const getEndpointTitle = useCallback(
     (endpoint: PaneEndpoint | null): string => {
-      if (!endpoint) return 'Remoto'
-      if (endpoint.kind === 'local') return 'Local'
+      if (!endpoint) return t('app.endpoint.remote')
+      if (endpoint.kind === 'local') return t('app.endpoint.local')
       const h = hostsRef.current.find((x) => x.id === endpoint.hostId)
-      return h?.name || hostStatesRef.current[endpoint.hostId]?.hostName || 'Remoto'
+      return h?.name || hostStatesRef.current[endpoint.hostId]?.hostName || t('app.endpoint.remote')
     },
     []
   )
@@ -364,7 +365,7 @@ function App() {
         }
 
         if (!opts?.silent) {
-          notify(`Conectado a ${res.hostState.hostName}`)
+          notify(t('app.connection.connected', { host: res.hostState.hostName }))
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -385,7 +386,12 @@ function App() {
         }
         if (!opts?.silent) {
           notify(msg, true)
-          if (profile && /permission denied|authentication|publickey|passphrase|senha/i.test(msg)) {
+          // Raw ssh2/OpenSSH auth errors are English; the worker's own "no password" error is
+          // localized, and the worker runs in the panel's locale (sent with app.bootstrap).
+          const needsCredentials =
+            /permission denied|authentication|publickey|passphrase/i.test(msg) ||
+            (profile !== undefined && msg.includes(t('worker.ssh.passwordMissing', { name: profile.name })))
+          if (profile && needsCredentials) {
             setModal({ kind: 'host', initial: profile, attachToPane: opts?.attachToPane })
           }
         }
@@ -408,7 +414,7 @@ function App() {
           }
         }
         const hostName = hostsRef.current.find((h) => h.id === hostId)?.name || hostId
-        notify(`Desconectado de ${hostName}`)
+        notify(t('app.connection.disconnected', { host: hostName }))
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
       }
@@ -500,7 +506,7 @@ function App() {
 
     void (async () => {
       try {
-        const boot = await requestWorker('app.bootstrap')
+        const boot = await requestWorker('app.bootstrap', { locale: getLocale() })
         setLocalHome(boot.localHome)
         localHomeRef.current = boot.localHome
         setSettings(boot.settings)
@@ -672,7 +678,7 @@ function App() {
     const next = !syncBrowsing
     setSyncBrowsing(next)
     void requestWorker('session.save', { syncBrowsing: next }).catch(() => undefined)
-    notify(next ? 'Navegação sincronizada (🔗) ativada' : 'Navegação sincronizada desativada')
+    notify(next ? t('app.sync.enabled') : t('app.sync.disabled'))
   }
 
   const navigatePane = useCallback(
@@ -706,8 +712,8 @@ function App() {
             const otherName = getEndpointTitle(other.endpoint)
             notify(
               relativeAction.kind === 'enter'
-                ? `Sync: pasta "${relativeAction.name}" não existe em ${otherName}`
-                : `Sync: não foi possível subir pasta em ${otherName}`
+                ? t('app.sync.folderMissing', { name: relativeAction.name, endpoint: otherName })
+                : t('app.sync.cannotGoUp', { endpoint: otherName })
             )
           }
         }
@@ -797,11 +803,11 @@ function App() {
       const direction = computeDirection(srcEp, dstEp)
 
       if (!srcEp || !dstEp || !direction) {
-        notify('Selecione ao menos um servidor remoto para transferir arquivos.', true)
+        notify(t('app.transfer.needRemote'), true)
         return
       }
       if (!isEndpointConnected(srcEp) || !isEndpointConnected(dstEp)) {
-        notify('Conecte os servidores envolvidos antes de transferir arquivos.', true)
+        notify(t('app.transfer.needConnected'), true)
         return
       }
       if (!entries.length) return
@@ -838,9 +844,9 @@ function App() {
           direction === 'remote-to-remote'
             ? `${getEndpointTitle(srcEp)} → ${getEndpointTitle(dstEp)} ⇄`
             : direction === 'upload'
-              ? 'Upload ↑'
-              : 'Download ↓'
-        notify(`${entries.length} item(ns) na fila (${dirLabel})`)
+              ? `${t('app.transfer.upload')} ↑`
+              : `${t('app.transfer.download')} ↓`
+        notify(t('app.transfer.queued', { count: entries.length, direction: dirLabel }))
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
       }
@@ -857,11 +863,11 @@ function App() {
       const direction = computeDirection(srcEp, dstEp)
 
       if (!srcEp || !dstEp || !direction) {
-        notify('Selecione ao menos um servidor remoto para transferir arquivos.', true)
+        notify(t('app.transfer.needRemote'), true)
         return
       }
       if (!isEndpointConnected(srcEp) || !isEndpointConnected(dstEp)) {
-        notify('Conecte os servidores envolvidos antes de transferir arquivos.', true)
+        notify(t('app.transfer.needConnected'), true)
         return
       }
       if (!entries.length) return
@@ -913,7 +919,7 @@ function App() {
     async (targetPaneId: PaneId, fileList: FileList) => {
       const targetPane = getPane(targetPaneId)
       if (!targetPane.endpoint || targetPane.endpoint.kind !== 'remote' || !isEndpointConnected(targetPane.endpoint)) {
-        notify('Conecte-se a um host remoto antes de arrastar arquivos do Finder.', true)
+        notify(t('app.finder.needRemote'), true)
         return
       }
       const targetHostId = targetPane.endpoint.hostId
@@ -943,7 +949,7 @@ function App() {
           })
           setTransfers(res.snapshot)
           if (layout === 'split') setDrawerOpen(true)
-          notify(`${withNativePaths.length} arquivo(s) do Finder na fila`)
+          notify(t('app.finder.queued', { count: withNativePaths.length }))
         } catch (err) {
           notify(err instanceof Error ? err.message : String(err), true)
         }
@@ -955,7 +961,7 @@ function App() {
       let uploaded = 0
       try {
         for (const file of files) {
-          notify(`Enviando do Finder: ${file.name}...`)
+          notify(t('app.finder.uploading', { name: file.name }))
           const init = await requestWorker('fs.uploadChunkInit', {
             hostId: targetHostId,
             targetDir,
@@ -992,7 +998,7 @@ function App() {
             throw innerErr
           }
         }
-        notify(`${uploaded} arquivo(s) enviado(s) do Finder para ${targetDir}`)
+        notify(t('app.finder.uploaded', { count: uploaded, dir: targetDir }))
         await refreshPane(targetPaneId)
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
@@ -1035,7 +1041,11 @@ function App() {
             : 'left'
       patchPane(localPaneId, { endpoint: { kind: 'local' }, homePath: localHomeRef.current })
       await loadPaneDirectory(localPaneId, { kind: 'local' }, workspaceHint.localPath)
-      notify(`Local sincronizado com ${workspaceHint.workspaceName || 'workspace'}`)
+      notify(
+        t('app.workspace.localSynced', {
+          workspace: workspaceHint.workspaceName || t('app.workspace.fallbackName')
+        })
+      )
     }
     if (workspaceHint.hostId) {
       const host = hostsRef.current.find((h) => h.id === workspaceHint.hostId)
@@ -1048,7 +1058,7 @@ function App() {
       }
     }
     if (!workspaceHint.localPath && !workspaceHint.hostId) {
-      notify('Nenhum workspace focado na Orca para sincronizar.')
+      notify(t('app.workspace.noneFocused'))
     }
   }
 
@@ -1079,7 +1089,7 @@ function App() {
         patchPane(paneId, { endpoint: paneId === 'left' ? { kind: 'local' } : null, entries: [] })
       }
     }
-    notify('Conexão removida')
+    notify(t('app.hosts.removed'))
   }
 
   const handleToggleBookmark = async (paneId: PaneId) => {
@@ -1101,7 +1111,7 @@ function App() {
         hostsRef.current = r.hosts
         setHostStates(r.hostStates)
         hostStatesRef.current = r.hostStates
-        notify(`${r.hosts.length} host(s) atualizado(s)`)
+        notify(t('app.hosts.refreshed', { count: r.hosts.length }))
       })
       .catch((err) => notify(err instanceof Error ? err.message : String(err), true))
   }, [notify])
@@ -1152,8 +1162,8 @@ function App() {
       pct,
       label:
         running.length === 1
-          ? `${sym} ${running[0].name} (${pct}%)`
-          : `${running.length} transferindo (${pct}%)`
+          ? `${sym} ${t('app.transfers.runningOne', { name: running[0].name, percent: pct })}`
+          : t('app.transfers.runningMany', { count: running.length, percent: pct })
     }
   }, [transfers.items])
 
@@ -1209,7 +1219,7 @@ function App() {
     onExtract: (paneId: PaneId, entry: FileEntry, createSubfolder: boolean) => {
       const pane = getPane(paneId)
       if (!pane.endpoint) return
-      notify(`Descompactando ${entry.name}...`)
+      notify(t('app.extract.running', { name: entry.name }))
       void requestWorker('fs.extract', {
         side: pane.endpoint.kind,
         archivePath: entry.path,
@@ -1218,7 +1228,7 @@ function App() {
         hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
       })
         .then(async (res) => {
-          notify(`Extraído em ${res.extractedTo}`)
+          notify(t('app.extract.done', { path: res.extractedTo }))
           await refreshPane(paneId)
         })
         .catch((err) => notify(err instanceof Error ? err.message : String(err), true))
@@ -1240,7 +1250,7 @@ function App() {
       if (ep) setModal({ kind: 'chmod', paneId, side: ep.kind, entry })
     },
     onCopyPath: (entry: FileEntry) => {
-      void navigator.clipboard?.writeText(entry.path).then(() => notify('Caminho copiado'))
+      void navigator.clipboard?.writeText(entry.path).then(() => notify(t('app.copyPath.done')))
     },
     onDelete: (paneId: PaneId, entries: FileEntry[]) => {
       const ep = getPane(paneId).endpoint
@@ -1303,10 +1313,10 @@ function App() {
 
     const transferLabel =
       transferDir === 'remote-to-remote'
-        ? `Enviar para ${otherTitle}`
+        ? t('app.pane.sendTo', { target: otherTitle })
         : transferDir === 'download'
-          ? 'Baixar para Local'
-          : `Enviar para ${otherTitle}`
+          ? t('app.pane.downloadToLocal')
+          : t('app.pane.sendTo', { target: otherTitle })
     const transferIcon: 'upload' | 'download' | 'arrows-up-down' =
       transferDir === 'remote-to-remote'
         ? 'arrows-up-down'
@@ -1382,20 +1392,22 @@ function App() {
           profile
             ? {
                 label: profile.needsSshBinding
-                  ? `Vincular SSH em ${profile.name}`
-                  : `Conectar a ${profile.name}`,
+                  ? t('app.pane.bindSsh', { host: profile.name })
+                  : t('app.pane.connectTo', { host: profile.name }),
                 hint: profile.needsSshBinding
-                  ? `Servidor Orca Remoto encontrado via VPN (${profile.hostname || 'endpoint'}). Configure o vínculo SSH uma vez para navegar via SFTP.`
-                  : `Pronto para abrir ponte SFTP em ${profile.name} (${profile.sourceLabel}).`,
+                  ? t('app.pane.bindSshHint', {
+                      endpoint: profile.hostname || t('app.pane.endpointFallback')
+                    })
+                  : t('app.pane.readyHint', { host: profile.name, source: profile.sourceLabel }),
                 onClick: () => void connectHostById(profile.id, { attachToPane: paneId }),
-                secondaryLabel: 'Gerenciar hosts',
+                secondaryLabel: t('app.pane.manageHosts'),
                 onSecondaryClick: () => setConnectionsOpen(true)
               }
             : {
-                label: 'Gerenciar conexões',
-                hint: 'Escolha um servidor no título acima ou configure uma nova conexão SSH/SFTP.',
+                label: t('app.pane.manageConnections'),
+                hint: t('app.pane.noEndpointHint'),
                 onClick: () => setConnectionsOpen(true),
-                secondaryLabel: 'Nova conexão',
+                secondaryLabel: t('app.pane.newConnection'),
                 onSecondaryClick: () => setModal({ kind: 'host', attachToPane: paneId })
               }
         }
@@ -1406,10 +1418,10 @@ function App() {
   const leftPaneEl = buildPaneElement('left')
   const rightPaneEl = buildPaneElement('right')
 
-  const leftTabLabel = leftPane.endpoint?.kind === 'remote' ? leftTitle : 'Local'
-  const rightTabLabel = rightPane.endpoint?.kind === 'remote' ? rightTitle : rightPane.endpoint?.kind === 'local' ? 'Local' : 'Remoto'
+  const leftTabLabel = leftPane.endpoint?.kind === 'remote' ? leftTitle : t('app.endpoint.local')
+  const rightTabLabel = rightPane.endpoint?.kind === 'remote' ? rightTitle : rightPane.endpoint?.kind === 'local' ? t('app.endpoint.local') : t('app.endpoint.remote')
   const activeTabLabel =
-    activeTab === 'local' ? leftTabLabel : activeTab === 'remote' ? rightTabLabel : 'Transferências'
+    activeTab === 'local' ? leftTabLabel : activeTab === 'remote' ? rightTabLabel : t('app.tabs.transfers')
 
   const leftRemoteState: HostConnectionState | null =
     leftPane.endpoint?.kind === 'remote'
@@ -1430,27 +1442,27 @@ function App() {
               class={`status-dot ${dotClassForState(overallStatus)}`}
               title={
                 overallStatus === 'connected'
-                  ? `${connectedHostCount} sessão(ões) SFTP conectada(s)`
+                  ? t('app.header.status.connected', { count: connectedHostCount })
                   : overallStatus === 'connecting'
-                    ? 'Conectando / reconectando sessão SFTP...'
-                    : 'Nenhuma sessão SFTP conectada'
+                    ? t('app.header.status.connecting')
+                    : t('app.header.status.none')
               }
             />
             <span class="header-title">{viewportWidth < 290 ? 'SFTP' : 'SFTP Bridge'}</span>
             {viewportWidth >= 430 && (
               <button
                 class={`header-conn-pill ${connectionsOpen ? 'active' : ''}`}
-                title="Abrir / fechar Gerenciador de Conexões e Hosts SFTP"
+                title={t('app.header.connectionsPill')}
                 onClick={() => {
                   setHubOpen(false)
                   setConnectionsOpen((v) => !v)
                 }}
               >
                 {overallStatus === 'connecting'
-                  ? 'Conectando...'
+                  ? t('app.header.connecting')
                   : connectedHostCount > 0
-                    ? `${connectedHostCount} online`
-                    : 'Offline'}
+                    ? t('app.header.onlineCount', { count: connectedHostCount })
+                    : t('app.header.offline')}
               </button>
             )}
           </div>
@@ -1462,8 +1474,8 @@ function App() {
                   class={`icon-btn ${syncBrowsing ? 'icon-btn-accent' : ''}`}
                   title={
                     syncBrowsing
-                      ? `Navegação Sincronizada ATIVA (${leftTitle} ⇄ ${rightTitle})`
-                      : `Ativar Navegação Sincronizada (${leftTitle} ⇄ ${rightTitle})`
+                      ? t('app.header.syncOn', { left: leftTitle, right: rightTitle })
+                      : t('app.header.syncOff', { left: leftTitle, right: rightTitle })
                   }
                   onClick={toggleSyncBrowsing}
                 >
@@ -1471,7 +1483,7 @@ function App() {
                 </button>
                 <button
                   class={`icon-btn ${drawerOpen ? 'active' : ''}`}
-                  title="Abrir / fechar fila de transferências"
+                  title={t('app.header.transferQueue')}
                   onClick={() => {
                     setConnectionsOpen(false)
                     setDrawerOpen((v) => !v)
@@ -1490,7 +1502,7 @@ function App() {
             )}
             <button
               class="icon-btn"
-              title="Ir para o diretório do Workspace ativo na Orca"
+              title={t('app.header.goToWorkspace')}
               onClick={() => {
                 setConnectionsOpen(false)
                 void handleSyncWorkspace()
@@ -1500,7 +1512,7 @@ function App() {
             </button>
             <button
               class={`icon-btn ${connectionsOpen ? 'icon-btn-accent' : ''}`}
-              title="Conexões e Hosts SFTP (abrir / fechar)"
+              title={t('app.header.connections')}
               onClick={() => {
                 setHubOpen(false)
                 setConnectionsOpen((v) => !v)
@@ -1510,7 +1522,7 @@ function App() {
             </button>
             <button
               class={`icon-btn ${hubOpen ? 'icon-btn-accent' : ''}`}
-              title="Central SFTP (abrir / fechar)"
+              title={t('app.header.quickHub')}
               onClick={() => setHubOpen((v) => !v)}
             >
               <Icon name="zap" size={14} />
@@ -1520,10 +1532,10 @@ function App() {
               disabled={!canSplit && layout === 'tabs'}
               title={
                 !canSplit
-                  ? 'Amplie a barra lateral (>= 520px) para ativar o modo Dividido'
+                  ? t('app.header.layoutTooNarrow')
                   : effectiveLayout === 'tabs'
-                    ? 'Alternar para modo Dividido (lado a lado)'
-                    : 'Alternar para modo Abas (compacto)'
+                    ? t('app.header.layoutToSplit')
+                    : t('app.header.layoutToTabs')
               }
               onClick={() => {
                 setConnectionsOpen(false)
@@ -1612,7 +1624,7 @@ function App() {
                     }}
                   >
                     <span class="compact-tab-trigger-left">
-                      <Icon name="arrows-up-down" size={13} /> Transferências
+                      <Icon name="arrows-up-down" size={13} /> {t('app.tabs.transfers')}
                     </span>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                       {renderTransferBadge()}
@@ -1649,9 +1661,9 @@ function App() {
                 aria-selected={activeTab === 'transfers'}
                 class={`seg-tab ${activeTab === 'transfers' ? 'active' : ''}`}
                 onClick={() => selectTab('transfers')}
-                title="Fila de Transferências"
+                title={t('app.tabs.transferQueue')}
               >
-                <span>{useShortTabLabel ? 'Transf.' : 'Transferências'}</span>
+                <span>{useShortTabLabel ? t('app.tabs.transfersShort') : t('app.tabs.transfers')}</span>
                 {renderTransferBadge()}
               </button>
             </div>
@@ -1685,7 +1697,7 @@ function App() {
                 e.preventDefault()
                 setDraggingSplit(true)
               }}
-              title="Arraste para redimensionar"
+              title={t('app.split.dragToResize')}
             />
             <div class="split-pane" style={{ width: `${100 - splitRatio}%` }}>
               {rightPaneEl}
@@ -1699,14 +1711,14 @@ function App() {
           >
             <div class="transfer-drawer-header" onClick={() => setDrawerOpen((v) => !v)}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, minWidth: 0 }}>
-                <span>Transferências</span>
+                <span>{t('app.tabs.transfers')}</span>
                 {renderTransferBadge()}
                 {runningSummary && <span class="transfer-drawer-summary">{runningSummary.label}</span>}
                 {!runningSummary && transfers.pausedCount > 0 && (
-                  <span class="transfer-drawer-summary">{transfers.pausedCount} pausada(s)</span>
+                  <span class="transfer-drawer-summary">{t('app.drawer.paused', { count: transfers.pausedCount })}</span>
                 )}
                 {!runningSummary && !transfers.pausedCount && transfers.completedCount > 0 && (
-                  <span class="transfer-drawer-summary">{transfers.completedCount} concluída(s)</span>
+                  <span class="transfer-drawer-summary">{t('app.drawer.completed', { count: transfers.completedCount })}</span>
                 )}
               </div>
               <Icon name={drawerOpen ? 'chevron-down' : 'chevron-up'} size={14} />
@@ -1750,21 +1762,16 @@ function App() {
           file={editorState.file}
           onSave={async (nextContent) => {
             const { file, paneId } = editorState
-            const res = await requestWorker('editor.write', {
+            // Leave editorState.file as loaded: a new payload would make the editor reload its text
+            // and drop what the user typed while this save ran.
+            await requestWorker('editor.write', {
               side: file.side,
               path: file.path,
               content: nextContent,
-              hostId: file.hostId
+              hostId: file.hostId,
+              lineEnding: file.lineEnding
             })
-            setEditorState((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    file: { ...prev.file, content: nextContent, mtimeMs: res.mtimeMs, size: res.size }
-                  }
-                : null
-            )
-            notify(`Salvo: ${file.name}`)
+            notify(t('app.editor.saved', { name: file.name }))
             void refreshPane(paneId)
           }}
           onReload={async () => {
@@ -1776,7 +1783,7 @@ function App() {
               forceText: true
             })
             setEditorState({ paneId, file: fresh })
-            notify('Arquivo recarregado')
+            notify(t('app.editor.reloaded'))
           }}
           onClose={() => setEditorState(null)}
         />
@@ -1856,10 +1863,10 @@ function App() {
 
       {modal?.kind === 'mkdir' && (
         <PromptModal
-          title={`Nova pasta (${getEndpointTitle(getPane(modal.paneId).endpoint)})`}
-          label="Nome da pasta"
-          placeholder="minha-pasta"
-          confirmLabel="Criar pasta"
+          title={t('app.mkdir.title', { endpoint: getEndpointTitle(getPane(modal.paneId).endpoint) })}
+          label={t('app.mkdir.label')}
+          placeholder={t('app.mkdir.placeholder')}
+          confirmLabel={t('app.mkdir.confirm')}
           onConfirm={async (name) => {
             const pane = getPane(modal.paneId)
             if (!pane.endpoint) return
@@ -1869,7 +1876,7 @@ function App() {
               name,
               hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
             })
-            notify(`Pasta "${name}" criada`)
+            notify(t('app.mkdir.done', { name }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -1878,10 +1885,10 @@ function App() {
 
       {modal?.kind === 'newFile' && (
         <PromptModal
-          title={`Novo arquivo (${getEndpointTitle(getPane(modal.paneId).endpoint)})`}
-          label="Nome do arquivo"
-          placeholder="notas.md"
-          confirmLabel="Criar e abrir"
+          title={t('app.newFile.title', { endpoint: getEndpointTitle(getPane(modal.paneId).endpoint) })}
+          label={t('app.newFile.label')}
+          placeholder={t('app.newFile.placeholder')}
+          confirmLabel={t('app.newFile.confirm')}
           onConfirm={async (name) => {
             const pane = getPane(modal.paneId)
             if (!pane.endpoint) return
@@ -1893,7 +1900,7 @@ function App() {
               content: '',
               hostId
             })
-            notify(`Arquivo "${name}" criado`)
+            notify(t('app.newFile.done', { name }))
             await refreshPane(modal.paneId)
             setEditorState({
               paneId: modal.paneId,
@@ -1915,10 +1922,10 @@ function App() {
 
       {modal?.kind === 'rename' && (
         <PromptModal
-          title="Renomear"
-          label="Novo nome"
+          title={t('app.rename.action')}
+          label={t('app.rename.label')}
           initialValue={modal.entry.name}
-          confirmLabel="Renomear"
+          confirmLabel={t('app.rename.action')}
           onConfirm={async (newName) => {
             const pane = getPane(modal.paneId)
             if (!pane.endpoint) return
@@ -1928,7 +1935,7 @@ function App() {
               newName,
               hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
             })
-            notify(`Renomeado para "${newName}"`)
+            notify(t('app.rename.done', { name: newName }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -1937,11 +1944,14 @@ function App() {
 
       {modal?.kind === 'chmod' && (
         <PromptModal
-          title={`Permissões (chmod) — ${modal.entry.name}`}
-          description={`Atual: ${modal.entry.permissions} (${formatModeOctal(modal.entry.mode)})`}
-          label="Modo octal (ex.: 644, 755, 600)"
+          title={t('app.chmod.title', { name: modal.entry.name })}
+          description={t('app.chmod.current', {
+            permissions: modal.entry.permissions,
+            octal: formatModeOctal(modal.entry.mode)
+          })}
+          label={t('app.chmod.label')}
           initialValue={formatModeOctal(modal.entry.mode)}
-          confirmLabel="Aplicar"
+          confirmLabel={t('app.chmod.confirm')}
           onConfirm={async (mode) => {
             const pane = getPane(modal.paneId)
             if (!pane.endpoint) return
@@ -1951,7 +1961,7 @@ function App() {
               mode,
               hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
             })
-            notify(`Permissões alteradas para ${mode}`)
+            notify(t('app.chmod.done', { mode }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -1974,7 +1984,7 @@ function App() {
               format,
               hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
             })
-            notify(`Compactado: ${posixBasename(res.archivePath)}`)
+            notify(t('app.compress.done', { name: posixBasename(res.archivePath) }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -1993,7 +2003,7 @@ function App() {
               paths: modal.entries.map((e) => e.path),
               hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
             })
-            notify(`${res.deletedCount} item(ns) excluído(s)`)
+            notify(t('app.delete.done', { count: res.deletedCount }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -2050,6 +2060,10 @@ function App() {
     </div>
   )
 }
+
+// Orca's UI language, not the OS one (`navigator.language`). Older Orca builds without it fall back to English.
+setLocale(typeof orca.locale === 'string' ? orca.locale : null)
+document.documentElement.lang = getLocale()
 
 const mountEl = document.getElementById('root')
 if (mountEl) {

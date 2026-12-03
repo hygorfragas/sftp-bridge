@@ -12,7 +12,7 @@
     {
       "path": "assets/screenshot-remote-diff.png",
       "alt": "Remote-to-remote SFTP transfer conflict modal comparing source and destination hosts with visual diff and .bak backup option",
-      "caption": "Transferência direta Remoto ⇄ Remoto com destaque explícito do host de destino, diff visual e backup .bak automático"
+      "caption": "Direct Remote ⇄ Remote transfer with the destination host clearly highlighted, visual diff and automatic .bak backup"
     }
   ],
   "description": "Dual-pane and tabbed SFTP browser for Orca SSH hosts and Remote Orca Servers with Remote-to-Remote streaming, pause/resume priority transfer queue, diff/backup conflict guard, live log tail, and quick editor.",
@@ -45,26 +45,26 @@
         "text": "SFTP",
         "icon": "folder",
         "tone": "neutral",
-        "tooltip": "SFTP Bridge — status de conexões e transferências",
+        "tooltip": "SFTP Bridge — connection and transfer status",
         "command": "sftp.status"
       }
     ],
     "commands": [
       {
         "id": "sftp.status",
-        "title": "SFTP Bridge: Mostrar status da fila"
+        "title": "SFTP Bridge: Show queue status"
       },
       {
         "id": "sftp.pauseAll",
-        "title": "SFTP Bridge: Pausar todas as transferências"
+        "title": "SFTP Bridge: Pause all transfers"
       },
       {
         "id": "sftp.resumeAll",
-        "title": "SFTP Bridge: Retomar todas as transferências"
+        "title": "SFTP Bridge: Resume all transfers"
       },
       {
         "id": "sftp.refreshHosts",
-        "title": "SFTP Bridge: Atualizar lista de hosts Orca e SSH"
+        "title": "SFTP Bridge: Refresh Orca and SSH host list"
       }
     ],
     "events": [
@@ -75,17 +75,17 @@
     "settings": [
       {
         "key": "defaultLayout",
-        "title": "Layout padrão do painel",
-        "description": "Escolha entre abas (ideal para sidebar estreita) ou dividido estilo Electerm.",
+        "title": "Default panel layout",
+        "description": "Tabs (best for a narrow sidebar) or a split view in the style of Electerm.",
         "type": "string",
         "default": "tabs",
         "enum": ["tabs", "split"],
-        "enumLabels": ["Abas (Local / Remoto / Transferências)", "Dividido (Local | Remoto)"]
+        "enumLabels": ["Tabs (Local / Remote / Transfers)", "Split (Local | Remote)"]
       },
       {
         "key": "maxConcurrentTransfers",
-        "title": "Transferências simultâneas",
-        "description": "Número máximo de arquivos transferidos ao mesmo tempo na fila.",
+        "title": "Concurrent transfers",
+        "description": "Maximum number of files the queue transfers at the same time.",
         "type": "integer",
         "default": 2,
         "minimum": 1,
@@ -93,15 +93,15 @@
       },
       {
         "key": "showHiddenFiles",
-        "title": "Mostrar arquivos ocultos",
-        "description": "Exibe arquivos e pastas iniciados com ponto (.) por padrão.",
+        "title": "Show hidden files",
+        "description": "Show files and folders starting with a dot (.) by default.",
         "type": "boolean",
         "default": true
       },
       {
         "key": "defaultArchiveFormat",
-        "title": "Formato padrão de compactação",
-        "description": "Formato pré-selecionado ao compactar arquivos ou pastas.",
+        "title": "Default archive format",
+        "description": "Format preselected when compressing files or folders.",
         "type": "string",
         "default": "zip",
         "enum": ["zip", "tar.gz"],
@@ -109,15 +109,15 @@
       },
       {
         "key": "notifyOnQueueComplete",
-        "title": "Notificar ao concluir transferências",
-        "description": "Exibe uma notificação desktop quando a fila de transferências terminar.",
+        "title": "Notify when transfers finish",
+        "description": "Show a desktop notification when the transfer queue is done.",
         "type": "boolean",
         "default": true
       },
       {
         "key": "maxEditableFileKB",
-        "title": "Tamanho máximo no editor rápido (KB)",
-        "description": "Limite de segurança para abrir arquivos no editor integrado.",
+        "title": "Maximum file size for the quick editor (KB)",
+        "description": "Safety limit for opening files in the built-in editor.",
         "type": "integer",
         "default": 1024,
         "minimum": 64,
