@@ -61,26 +61,81 @@ export function buildRemoteKillScript(pid: number, tempPaths: string[] = []): st
 }
 
 /**
+ * Separates the PID line a remote command prints first (`<marker><pid>`) from the command's real
+ * output. Text is held back until the PID line is complete, so the marker never reaches the output,
+ * also when it arrives split across chunks. Output a login script prints before it (a noisy
+ * ~/.bashrc) is passed on as normal output; without a PID line within the first `limit` characters
+ * the held-back text is passed on and the PID stays unknown.
+ */
+export class PidLineStripper {
+  /** The command shell's PID, once the PID line was seen. */
+  pid: number | null = null
+  /** The PID line was found (or given up on): everything from here on is plain output. */
+  done = false
+  private head = ''
+
+  constructor(
+    private readonly marker: string,
+    private readonly limit = 64 * 1024
+  ) {}
+
+  /** Takes the next piece of (decoded) stdout and returns the part that is real output. */
+  push(text: string): string {
+    if (this.done) return text
+    this.head += text
+    let at = this.head.startsWith(this.marker) ? 0 : this.head.indexOf(`\n${this.marker}`)
+    if (at > 0) at += 1
+    const nl = at === -1 ? -1 : this.head.indexOf('\n', at)
+    if (nl === -1) {
+      if (this.head.length > this.limit) return this.flush()
+      return ''
+    }
+    this.done = true
+    const m = /^(\d+)$/.exec(this.head.slice(at + this.marker.length, nl).trim())
+    if (m) this.pid = Number(m[1])
+    const out = this.head.slice(0, at) + this.head.slice(nl + 1)
+    this.head = ''
+    return out
+  }
+
+  /** The output ended (or the limit was reached): returns what is still held back. */
+  flush(): string {
+    this.done = true
+    const out = this.head
+    this.head = ''
+    return out
+  }
+}
+
+export interface RemoteCommandOptions extends CommandOptions {
+  /**
+   * Streams the output as it arrives instead of collecting it (for a command that runs until it
+   * is stopped, such as `tail -F`): the outcome's stdout stays empty, `maxBuffer` does not apply,
+   * and its stderr holds only an error from opening the channel. The PID line is never passed on.
+   */
+  onOutput?: (text: string, stream: 'stdout' | 'stderr') => void
+}
+
+/**
  * Runs `command` remotely without a time limit and makes it cancellable. The command is prefixed
  * with a line that prints its shell's PID (`$$`) behind a random marker; `cancel()` then stops
  * the command's process group with `buildRemoteKillScript` over a second exec channel, removes
  * its temp files and closes the channel. Closing the channel alone would leave the remote
- * archiver running.
+ * command running (an archiver, a `tail -F`).
  */
-export function startRemoteCommand(open: ExecOpener, command: string, options: CommandOptions = {}): RunningCommand {
+export function startRemoteCommand(open: ExecOpener, command: string, options: RemoteCommandOptions = {}): RunningCommand {
   const maxBuffer = options.maxBuffer ?? 1024 * 1024
+  const onOutput = options.onOutput
   const marker = `${randomBytes(8).toString('hex')} PID `
   const wrapped = `printf '%s%s\\n' '${marker}' "$$"\n${command}`
 
   let channel: ExecChannel | null = null
   let stdout = ''
   let stderr = ''
-  let head = ''
-  let headDone = false
+  const pidLine = new PidLineStripper(marker)
   let overflow = false
   let cancelled = false
   let ended = false
-  let pid: number | null = null
   let resolvePid: (pid: number | null) => void = () => undefined
   const pidKnown = new Promise<number | null>((resolve) => {
     resolvePid = resolve
@@ -96,6 +151,10 @@ export function startRemoteCommand(open: ExecOpener, command: string, options: C
 
   const appendStdout = (text: string): void => {
     if (overflow || !text) return
+    if (onOutput) {
+      onOutput(text, 'stdout')
+      return
+    }
     stdout += text
     if (stdout.length > maxBuffer) {
       overflow = true
@@ -103,47 +162,26 @@ export function startRemoteCommand(open: ExecOpener, command: string, options: C
     }
   }
 
-  /**
-   * Finds the PID line. Output a login script prints before it (a noisy ~/.bashrc) is passed on as
-   * normal output; without a PID line within the first 64 KiB the command cannot be cancelled.
-   */
   const onStdout = (chunk: Buffer): void => {
-    const text = stdoutDecoder.write(chunk)
-    if (headDone) {
-      appendStdout(text)
-      return
+    const wasDone = pidLine.done
+    appendStdout(pidLine.push(stdoutDecoder.write(chunk)))
+    if (!wasDone && pidLine.done) resolvePid(pidLine.pid)
+  }
+
+  const onStderr = (chunk: Buffer): void => {
+    const text = stderrDecoder.write(chunk)
+    if (onOutput) {
+      if (text) onOutput(text, 'stderr')
+    } else if (stderr.length < maxBuffer) {
+      stderr += text
     }
-    head += text
-    let at = head.startsWith(marker) ? 0 : head.indexOf(`\n${marker}`)
-    if (at > 0) at += 1
-    const nl = at === -1 ? -1 : head.indexOf('\n', at)
-    if (nl === -1) {
-      if (head.length > 64 * 1024) {
-        headDone = true
-        appendStdout(head)
-        head = ''
-        resolvePid(null)
-      }
-      return
-    }
-    headDone = true
-    const m = /^(\d+)$/.exec(head.slice(at + marker.length, nl).trim())
-    if (m) pid = Number(m[1])
-    const before = head.slice(0, at)
-    const rest = head.slice(nl + 1)
-    head = ''
-    appendStdout(before + rest)
-    resolvePid(pid)
   }
 
   const finish = (code: number | null): void => {
     if (ended) return
     ended = true
-    if (!headDone && head) {
-      headDone = true
-      appendStdout(head)
-    }
-    resolvePid(pid)
+    appendStdout(pidLine.flush())
+    resolvePid(pidLine.pid)
     resolveClosed(code)
   }
 
@@ -151,9 +189,7 @@ export function startRemoteCommand(open: ExecOpener, command: string, options: C
     (ch) => {
       channel = ch
       ch.onStdout(onStdout)
-      ch.onStderr((d) => {
-        if (stderr.length < maxBuffer) stderr += stderrDecoder.write(d)
-      })
+      ch.onStderr(onStderr)
       ch.onClose(finish)
     },
     (err: unknown) => {

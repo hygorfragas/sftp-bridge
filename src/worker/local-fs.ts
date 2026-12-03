@@ -31,7 +31,7 @@ import {
   resolveArchiveName,
   suggestFreeArchiveName
 } from './archive-commands.ts'
-import { commandTask, type RunningTask, startLocalCommand } from './running-command.ts'
+import { commandTask, KILL_GRACE_MS, type RunningTask, startLocalCommand } from './running-command.ts'
 import type { TailHandle } from './transport-types.ts'
 
 export function getLocalHome(): string {
@@ -336,16 +336,25 @@ export function startLocalTail(
   onClose: (reason?: string) => void
 ): TailHandle {
   const resolved = resolve(filePath)
+  // `tail` itself, without a shell in between: SIGTERM reaches the process that reads the file.
   const proc = spawn('tail', ['-n', String(Math.max(10, Math.min(2000, lines))), '-F', resolved], {
     stdio: ['ignore', 'pipe', 'pipe']
+  })
+  const closed = new Promise<void>((res) => {
+    proc.on('close', () => res())
+    proc.on('error', () => res())
   })
   proc.stdout.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
   proc.stderr.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
   proc.on('error', (err) => onClose(err.message))
   proc.on('close', (code) => onClose(code ? t('worker.tail.tailExited', { code }) : undefined))
   return {
-    stop: () => {
-      if (!proc.killed) proc.kill('SIGTERM')
+    stop: async () => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return
+      proc.kill('SIGTERM')
+      const killTimer = setTimeout(() => proc.kill('SIGKILL'), KILL_GRACE_MS)
+      await closed
+      clearTimeout(killTimer)
     }
   }
 }

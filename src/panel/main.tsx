@@ -813,6 +813,34 @@ function App() {
     [getPane, notify, tailSession]
   )
 
+  /**
+   * Holds the lease on the shown tail: one `tail.watch` request open at a time (the worker answers
+   * within 20 s). When the panel closes, Orca aborts the open request and the worker stops the
+   * tail; without this, the tail process would run on after the panel is gone.
+   */
+  const watchedTailId = tailSession?.tailId
+  useEffect(() => {
+    if (!watchedTailId) return
+    let active = true
+    void (async () => {
+      let failures = 0
+      while (active) {
+        try {
+          const { open } = await requestWorker('tail.watch', { tailId: watchedTailId })
+          if (!open) return
+          failures = 0
+        } catch {
+          // A transient bridge error: ask again.
+          if (++failures >= 3) return
+          await new Promise((r) => setTimeout(r, 1000))
+        }
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [watchedTailId])
+
   const closeLogTail = useCallback(() => {
     if (!tailSession) return
     const id = tailSession.tailId

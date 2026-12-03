@@ -50,6 +50,7 @@ import {
 } from './local-fs.ts'
 import { type RemoteTransport, SFTP_OPEN_FLAGS, SshSftpTransport } from './ssh-sftp-client.ts'
 import type { RunningTask } from './running-command.ts'
+import { TailSessions } from './tail-sessions.ts'
 import { TransferManager } from './transfer-manager.ts'
 import type { TailHandle } from './transport-types.ts'
 
@@ -80,7 +81,7 @@ let activeTransportsRef: Map<string, RemoteTransport> | null = null
 let activeManager: TransferManager | null = null
 let activeHostPollTimer: ReturnType<typeof setInterval> | null = null
 let activeArchiveJobs: ArchiveJobs | null = null
-const activeTails = new Map<string, { stop: () => void }>()
+let activeTailSessions: TailSessions | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
   const transports = new Map<string, RemoteTransport>()
@@ -94,6 +95,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   activeTransportsRef = transports
   const archiveJobs = new ArchiveJobs()
   activeArchiveJobs = archiveJobs
+  const tailSessions = new TailSessions()
+  activeTailSessions = tailSessions
   const hostStates = new Map<string, HostSftpState>()
   const manuallyDisconnected = new Set<string>()
   const activeChunkUploads = new Map<
@@ -989,7 +992,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (closed) return
       closed = true
       flush()
-      activeTails.delete(tailId)
+      tailSessions.ended(tailId)
       post('tail.closed', { tailId, reason })
     }
 
@@ -1001,25 +1004,25 @@ export default function activate(orca: OrcaWorkerApi): void {
       handleTail = transport.startTail(path, lines || 200, onChunk, onClose)
     }
 
-    activeTails.set(tailId, {
-      stop: () => {
-        closed = true
-        if (timer) clearTimeout(timer)
-        handleTail.stop()
-      }
+    tailSessions.add(tailId, async () => {
+      closed = true
+      if (timer) clearTimeout(timer)
+      await handleTail.stop()
     })
 
     return { tailId, path, side }
   })
 
+  // Answers at once; stopping a remote tail (a kill over a second exec channel) goes on meanwhile.
   handle('tail.stop', async ({ tailId }) => {
-    const t = activeTails.get(tailId)
-    if (t) {
-      t.stop()
-      activeTails.delete(tailId)
-    }
+    void tailSessions.stop(tailId)
     return { ok: true as const }
   })
+
+  // The viewer's lease on its tail: an aborted watch (the panel closed) stops the tail.
+  handle('tail.watch', async ({ tailId }, context) => ({
+    open: await tailSessions.watch(tailId, context?.signal)
+  }))
 
   // Archive jobs: no time limit; the panel waits with `archive.wait` and can cancel them.
   handle('fs.compress', async ({ side, cwd, names, archiveName, format, replace, hostId }) => {
@@ -1394,8 +1397,9 @@ export async function deactivate(): Promise<void> {
   // Stop running archive jobs (local process groups, remote commands) before the connections close.
   await activeArchiveJobs?.cancelAll()
   activeArchiveJobs = null
-  for (const t of activeTails.values()) t.stop()
-  activeTails.clear()
+  // Stop the tails (remote ones over their still open connection) before the connections close.
+  await activeTailSessions?.stopAll()
+  activeTailSessions = null
   activeManager?.shutdown()
   if (activeTransportsRef) {
     for (const t of activeTransportsRef.values()) t.destroy()

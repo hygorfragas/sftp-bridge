@@ -1,34 +1,18 @@
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, test } from 'orca/testing'
 import '../src/protocol.ts'
 import { ArchiveJobs } from '../src/worker/archive-jobs.ts'
 import { collectLinesWithBudget, openSshExecOpener, startRemoteCommand } from '../src/worker/remote-exec.ts'
 import { CancelledError, type RunningTask } from '../src/worker/running-command.ts'
-import * as workerMod from '../dist/worker.mjs'
 import { waitForJob } from './helpers/archive-jobs.ts'
-import { startExecSshServer } from './helpers/exec-ssh-server.ts'
-
-type Worker = Awaited<ReturnType<typeof mountWorker>>
+import { writeFakeSsh } from './helpers/exec-ssh-server.ts'
+import { assertAllGone, isRunning, readPids, waitUntil } from './helpers/processes.ts'
+import { newWorker, withRemote } from './helpers/worker.ts'
 
 const REAL_TAR = execFileSync('/bin/sh', ['-c', 'command -v tar'], { encoding: 'utf8' }).trim()
-
-async function newWorker(): Promise<Worker> {
-  const worker = await mountWorker(workerMod, {
-    host: mockHost({
-      results: {
-        'workspace.readContext': null,
-        'workspace.list': { workspaces: [], truncated: false },
-        'statusBar.update': { ok: true },
-        'notifications.show': { delivered: true }
-      }
-    })
-  })
-  await worker.request('app.bootstrap', { locale: 'en' })
-  return worker
-}
 
 /**
  * A temp dir with a `bin` folder of fake archive tools that is put first on PATH (the worker's
@@ -89,53 +73,12 @@ async function fakeTool(
   await chmod(join(bin, name), 0o755)
 }
 
-async function readPids(file: string): Promise<number[]> {
-  try {
-    return (await readFile(file, 'utf8'))
-      .split('\n')
-      .map((l) => Number(l.trim()))
-      .filter((n) => Number.isInteger(n) && n > 1)
-  } catch {
-    return []
-  }
-}
-
-/** Alive and not a zombie (a zombie has stopped; it only waits to be reaped). */
-function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-  } catch {
-    return false
-  }
-  try {
-    const stat = execFileSync('cat', [`/proc/${pid}/stat`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z'
-  } catch {
-    return false
-  }
-}
-
-async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs: number, what: string): Promise<void> {
-  const start = Date.now()
-  while (!(await predicate())) {
-    if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for: ${what}`)
-    await new Promise((r) => setTimeout(r, 25))
-  }
-}
-
 /** Waits until both fake processes (tool + its sleep child) are recorded and running. */
 async function waitForFakeProcesses(pidsFile: string, count = 2): Promise<number[]> {
   await waitUntil(async () => (await readPids(pidsFile)).length >= count, 10_000, 'fake tool started')
   const pids = await readPids(pidsFile)
   for (const pid of pids) assert.ok(isRunning(pid), `process ${pid} runs before the cancel`)
   return pids
-}
-
-async function assertAllGone(pids: number[]): Promise<void> {
-  // A killed process may stay a zombie for a moment until its parent reaps it.
-  await waitUntil(() => pids.every((p) => !isRunning(p)), 3000, `processes ${pids.join(', ')} gone`).catch(() => {
-    assert.fail(`still running after cancel: ${pids.filter(isRunning).join(', ')}`)
-  })
 }
 
 const tempFiles = async (dir: string) =>
@@ -242,34 +185,6 @@ test('worker deactivate cancels running archive jobs (no orphan processes, no te
   })
 })
 
-/** Connects the worker to an in-process SSH server whose exec runs real processes. */
-async function withRemote(
-  setsid: boolean,
-  home: string,
-  fn: (worker: Worker, remote: { side: 'remote'; hostId: string }) => Promise<void>
-): Promise<void> {
-  const srv = await startExecSshServer({ setsid })
-  const worker = await newWorker()
-  try {
-    const saved = await worker.request('hosts.save', {
-      name: 'Cancel exec test',
-      hostname: '127.0.0.1',
-      port: srv.port,
-      username: 'tester',
-      authMethod: 'password',
-      password: srv.password,
-      // a small folder: the test server lists a whole folder in one SFTP packet
-      defaultRemotePath: home
-    })
-    const conn = await worker.request('connection.connect', { hostId: saved.host.id })
-    assert.equal(conn.connection.transportMode, 'ssh2-sftp')
-    await fn(worker, { side: 'remote', hostId: saved.host.id })
-  } finally {
-    await worker.deactivate()
-    await srv.close()
-  }
-}
-
 for (const setsid of [true, false]) {
   const how = setsid ? 'process group (sshd-like setsid)' : 'process tree (no setsid)'
   test(`remote cancel over exec stops the remote ${how}; temp file removed, "cancelled"`, async () => {
@@ -316,29 +231,6 @@ test('remote: disconnecting while an archive job runs stops the remote process i
     })
   })
 })
-
-/**
- * Stands in for the ssh client: runs the last argument like sshd does (`sh -c` in a new session)
- * and relays its output. Like a real ssh client, being killed does not stop the remote command.
- */
-async function writeFakeSsh(dir: string): Promise<string> {
-  const fakeSsh = join(dir, 'fake-ssh.mjs')
-  await writeFile(
-    fakeSsh,
-    [
-      `#!${process.execPath}`,
-      `import { spawn } from 'node:child_process'`,
-      `const cmd = process.argv[process.argv.length - 1]`,
-      `const child = spawn('/bin/sh', ['-c', cmd], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })`,
-      `child.stdout.pipe(process.stdout)`,
-      `child.stderr.pipe(process.stderr)`,
-      `child.on('close', (code) => process.exit(code ?? 255))`,
-      `process.on('SIGTERM', () => process.exit(255))`
-    ].join('\n')
-  )
-  await chmod(fakeSsh, 0o755)
-  return fakeSsh
-}
 
 test('remote search: aborting, or running out of time, stops the remote find; complete lines found so far are kept', async () => {
   await withFakeTools(async ({ root, bin, pidsFile }) => {

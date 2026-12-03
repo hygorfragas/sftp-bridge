@@ -137,6 +137,15 @@ declare module 'orca' {
       input: { tailId: string }
       output: { ok: true }
     }
+    /**
+     * The viewer's lease on its tail: the panel keeps one open while the viewer shows the tail.
+     * Answers within 20 s; `open: false` once the tail is gone. An aborted watch (the panel
+     * closed), or none for 30 s, stops the tail.
+     */
+    'tail.watch': {
+      input: { tailId: string }
+      output: { open: boolean }
+    }
 
     // Archive / Extract (server-side or local)
     // Archive jobs: compress, extract and the extract check start a job and answer at once with its

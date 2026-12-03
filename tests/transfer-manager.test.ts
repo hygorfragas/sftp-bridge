@@ -116,7 +116,7 @@ function createMemoryTransport(
       return { results: [], truncated: false }
     },
     startTail() {
-      return { stop: () => {} }
+      return { stop: async () => {} }
     },
     destroy() {}
   }
