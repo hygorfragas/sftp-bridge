@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks'
 import { formatBytes } from '../../shared/file-utils.ts'
+import { t } from '../../shared/i18n/index.ts'
 import type { ImagePreviewPayload } from '../../shared/types.ts'
 import { Icon } from './Icons.tsx'
 
@@ -37,7 +38,7 @@ export function ImagePreview({
       <div class="editor-header">
         <div class="editor-title-wrap">
           <div class="editor-title">
-            <span class="pill">{image.side === 'remote' ? 'Remoto' : 'Local'}</span>
+            <span class="pill">{image.side === 'remote' ? t('dialogs.common.remote') : t('dialogs.common.local')}</span>
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {image.name}
             </span>
@@ -48,25 +49,31 @@ export function ImagePreview({
         </div>
 
         <div class="header-actions">
-          <button class="btn xs" onClick={() => stepZoom(-25)} title="Diminuir zoom">
+          <button class="btn xs" onClick={() => stepZoom(-25)} title={t('dialogs.imagePreview.zoomOut')}>
             −
           </button>
           <button
             class={`btn xs ${zoom === 'fit' ? 'primary' : ''}`}
             onClick={() => setZoom('fit')}
-            title="Ajustar à tela"
+            title={t('dialogs.imagePreview.fitTitle')}
           >
-            {zoom === 'fit' ? 'Ajustar' : `${zoom}%`}
+            {zoom === 'fit' ? t('dialogs.imagePreview.fit') : `${zoom}%`}
           </button>
-          <button class="btn xs" onClick={() => stepZoom(25)} title="Aumentar zoom">
+          <button class="btn xs" onClick={() => stepZoom(25)} title={t('dialogs.imagePreview.zoomIn')}>
             +
           </button>
           {onTransfer && canTransfer && (
-            <button class="btn xs" onClick={onTransfer} title={image.side === 'remote' ? 'Baixar para Local' : 'Enviar para Remoto'}>
+            <button
+              class="btn xs"
+              onClick={onTransfer}
+              title={
+                image.side === 'remote' ? t('dialogs.imagePreview.downloadToLocal') : t('dialogs.imagePreview.uploadToRemote')
+              }
+            >
               <Icon name={image.side === 'remote' ? 'download' : 'upload'} size={12} />
             </button>
           )}
-          <button class="icon-btn" onClick={onClose} title="Fechar preview (Esc)">
+          <button class="icon-btn" onClick={onClose} title={t('dialogs.imagePreview.close')}>
             <Icon name="close" size={14} />
           </button>
         </div>
@@ -90,7 +97,7 @@ export function ImagePreview({
           {dims ? `${dims.w} × ${dims.h} px · ` : ''}
           {formatBytes(image.size)} · {image.mimeType}
         </span>
-        <span>Preview rápido</span>
+        <span>{t('dialogs.imagePreview.footer')}</span>
       </div>
     </div>
   )
