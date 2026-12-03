@@ -52,6 +52,7 @@ export default {
   'worker.hosts.sshConfig': 'SSH Config',
   'worker.hosts.sshConfigWithHost': 'SSH Config ({host})',
   'worker.hosts.manual': 'Manual ({user}@{host})',
+  'worker.hosts.manualNoUser': 'Manual ({host})',
 
   'worker.side.local': 'Local',
 
@@ -73,6 +74,7 @@ export default {
   'worker.error.invalidNewName': 'Novo nome inválido.',
   'worker.error.alreadyExists': '"{name}" já existe. Escolha outro nome.',
   'worker.error.noFreeBackupName': 'Nenhum nome livre encontrado para o backup de "{name}".',
+  'worker.error.unsafeTargetName': 'Recusado "{name}": esse nome gravaria fora da pasta de destino.',
   'worker.error.deleteRootBlocked': 'Operação bloqueada por segurança: não é permitido excluir "/".',
   'worker.error.deletePathBlocked': 'Operação bloqueada por segurança para o caminho: {path}',
   'worker.error.invalidMode': 'Permissão inválida. Use formato octal como 644 ou 755.',
@@ -94,6 +96,12 @@ export default {
   'worker.ssh.closedBeforeReady': 'Conexão SSH encerrada antes de ficar pronta.',
   'worker.ssh.commandExitCode': 'Comando remoto falhou com código {code}.',
   'worker.ssh.openFailed': 'Não foi possível abrir SFTP em "{name}".',
+  'worker.ssh.hostKeyChanged':
+    'A chave do host {host} mudou e não corresponde mais ao seu arquivo known_hosts. Alguém pode estar interceptando a conexão (ataque man-in-the-middle), por isso a conexão foi recusada. Confirme a nova chave com o administrador do servidor e depois atualize o known_hosts.',
+  'worker.ssh.hostKeyRevoked': 'A chave do host {host} está marcada como revogada no seu arquivo known_hosts. A conexão foi recusada.',
+  'worker.ssh.hostKeyVerificationFailed': 'Não foi possível verificar a chave do host {host}, por isso a conexão foi recusada: {detail}',
+  'worker.ssh.hostKeyUnknownStrict':
+    'A chave do host {host} não está no seu arquivo known_hosts, e sua configuração de SSH (StrictHostKeyChecking yes) não permite adicionar novas chaves automaticamente. Execute "{command}" uma vez em um terminal, confira a impressão digital exibida e confirme-a; depois conecte novamente.',
 
   'worker.tail.streamClosed': 'Stream encerrado ({code})',
   'worker.tail.tailExited': 'tail encerrado ({code})',

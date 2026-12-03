@@ -55,6 +55,7 @@ export default {
   'worker.hosts.sshConfig': 'SSH config',
   'worker.hosts.sshConfigWithHost': 'SSH config ({host})',
   'worker.hosts.manual': 'Manual ({user}@{host})',
+  'worker.hosts.manualNoUser': 'Manual ({host})',
 
   // Endpoint name for the local machine in transfers
   'worker.side.local': 'Local',
@@ -78,6 +79,7 @@ export default {
   'worker.error.invalidNewName': 'Invalid new name.',
   'worker.error.alreadyExists': '"{name}" already exists. Choose another name.',
   'worker.error.noFreeBackupName': 'No free backup name found for "{name}".',
+  'worker.error.unsafeTargetName': 'Refused "{name}": this name would write outside the target folder.',
   'worker.error.deleteRootBlocked': 'Blocked for safety: deleting "/" is not allowed.',
   'worker.error.deletePathBlocked': 'Blocked for safety for this path: {path}',
   'worker.error.invalidMode': 'Invalid permissions. Use octal format such as 644 or 755.',
@@ -97,6 +99,12 @@ export default {
   'worker.ssh.closedBeforeReady': 'SSH connection closed before it was ready.',
   'worker.ssh.commandExitCode': 'Remote command failed with code {code}.',
   'worker.ssh.openFailed': 'Couldn\'t open SFTP on "{name}".',
+  'worker.ssh.hostKeyChanged':
+    'The host key of {host} has changed and no longer matches your known_hosts file. Someone may be intercepting the connection (man-in-the-middle attack), so the connection was refused. Check the new key with the server\'s administrator, then update known_hosts.',
+  'worker.ssh.hostKeyRevoked': 'The host key of {host} is marked as revoked in your known_hosts file. The connection was refused.',
+  'worker.ssh.hostKeyVerificationFailed': 'The host key of {host} could not be verified, so the connection was refused: {detail}',
+  'worker.ssh.hostKeyUnknownStrict':
+    'The host key of {host} is not in your known_hosts file, and your SSH configuration (StrictHostKeyChecking yes) does not allow adding new host keys automatically. Run "{command}" once in a terminal, check the fingerprint it shows and confirm it, then connect again.',
 
   // Log tail
   'worker.tail.streamClosed': 'Stream closed ({code})',
