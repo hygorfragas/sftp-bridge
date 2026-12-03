@@ -3,9 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import '../protocol.ts'
 import { formatModeOctal, posixBasename, posixDirname, posixJoin } from '../shared/file-utils.ts'
 import { deduplicateHostsForDisplay } from '../shared/host-display.ts'
+import { getLocale, setLocale, t } from '../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
   BookmarkEntry,
+  ConflictDiffResult,
   ConnectionStatus,
   EditorFilePayload,
   FileEntry,
@@ -19,6 +21,7 @@ import type {
   PluginUserSettings,
   SaveHostInput,
   SearchResultEntry,
+  TransferConflict,
   TransferDirection,
   TransferPriority,
   TransferSnapshot,
@@ -41,30 +44,49 @@ import {
 import { QuickEditor } from './components/QuickEditor.tsx'
 import { QuickHubPopover } from './components/QuickHubPopover.tsx'
 import { TransferPanel } from './components/TransferPanel.tsx'
+import {
+  applyPaneListing,
+  beginPaneListing,
+  clearPaneListing,
+  EMPTY_PANE,
+  failPaneListing,
+  paneActionTarget,
+  type PaneState,
+  sameEndpoint,
+  switchPaneEndpoint
+} from './pane-state.ts'
 
 type ActiveTab = 'local' | 'remote' | 'transfers'
 
-interface PaneState {
-  endpoint: PaneEndpoint | null
-  path: string
-  homePath: string
-  entries: FileEntry[]
-  loading: boolean
-  error: string | null
-  selected: Set<string>
-  showHidden: boolean
+type PaneModalKind = 'mkdir' | 'newFile' | 'rename' | 'chmod' | 'compress' | 'delete'
+/** A pane modal acts on the endpoint and folder the pane listed when it opened, never on later ones. */
+type PaneModal = Extract<NonNullable<ModalState>, { kind: PaneModalKind }> & { endpoint: PaneEndpoint; path: string }
+/** The conflict dialog carries its resolution, bound to the source and target the check ran against. */
+interface ConflictModalState {
+  kind: 'conflict'
+  direction: TransferDirection
+  sourceLabel: string
+  targetLabel: string
+  totalCount: number
+  conflicts: TransferConflict[]
+  diff: (conflict: TransferConflict) => Promise<ConflictDiffResult>
+  overwrite: (backupBeforeOverwrite: boolean) => Promise<void>
+  rename: (customNames: Record<string, string>) => Promise<void>
+  skip: () => Promise<void>
 }
+type AppModal = Exclude<ModalState, { kind: PaneModalKind | 'conflict' }> | PaneModal | ConflictModalState
 
-const EMPTY_PANE: PaneState = {
-  endpoint: null,
-  path: '',
-  homePath: '.',
-  entries: [],
-  loading: false,
-  error: null,
-  selected: new Set(),
-  showHidden: true
+/** The endpoint the context menu's entries were listed from (null: the pane had no listing). */
+type AppContextMenu = ContextMenuState & { from: PaneEndpoint | null }
+
+/** What an upload, download or remote-to-remote copy reads from and writes to, fixed when it starts. */
+interface TransferPlan {
+  direction: TransferDirection
+  source: PaneEndpoint
+  target: PaneEndpoint
+  targetDir: string
 }
+type TransferItem = Pick<FileEntry, 'path' | 'name' | 'isDirectory' | 'size' | 'mtimeMs'>
 
 const EMPTY_TRANSFERS: TransferSnapshot = {
   items: [],
@@ -123,13 +145,27 @@ function otherPaneId(pane: PaneId): PaneId {
   return pane === 'left' ? 'right' : 'left'
 }
 
+/** Source and target of a transfer request, as the worker's transfer handlers take them. */
+function transferEndpoints(plan: TransferPlan) {
+  const sourceHostId = plan.source.kind === 'remote' ? plan.source.hostId : undefined
+  const targetHostId = plan.target.kind === 'remote' ? plan.target.hostId : undefined
+  return {
+    hostId: targetHostId || sourceHostId,
+    direction: plan.direction,
+    sourceSide: plan.source.kind,
+    sourceHostId,
+    targetSide: plan.target.kind,
+    targetHostId
+  }
+}
+
 function App() {
   const [layout, setLayout] = useState<LayoutMode>('tabs')
   const [activeTab, setActiveTab] = useState<ActiveTab>('local')
   const [settings, setSettings] = useState<PluginUserSettings>(DEFAULT_SETTINGS)
   const [hosts, setHosts] = useState<HostProfile[]>([])
   const [hostStates, setHostStates] = useState<Record<string, HostSftpState>>({})
-  const [connection, setConnection] = useState<ConnectionStatus>({
+  const [, setConnection] = useState<ConnectionStatus>({
     hostId: null,
     hostName: null,
     connected: false,
@@ -156,14 +192,18 @@ function App() {
   })
 
   // UI overlays & split sizing
-  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const [contextMenu, setContextMenu] = useState<AppContextMenu | null>(null)
   const [editorState, setEditorState] = useState<{ paneId: PaneId; file: EditorFilePayload } | null>(null)
-  const [previewState, setPreviewState] = useState<{ paneId: PaneId; image: ImagePreviewPayload } | null>(null)
+  const [previewState, setPreviewState] = useState<{
+    paneId: PaneId
+    from: PaneEndpoint
+    image: ImagePreviewPayload
+  } | null>(null)
   const [tailSession, setTailSession] = useState<ActiveTailSession | null>(null)
   const [syncBrowsing, setSyncBrowsing] = useState(false)
   const [hubOpen, setHubOpen] = useState(false)
   const [connectionsOpen, setConnectionsOpen] = useState(false)
-  const [modal, setModal] = useState<ModalState>(null)
+  const [modal, setModal] = useState<AppModal>(null)
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null)
   const [splitRatio, setSplitRatio] = useState(50)
   const [draggingSplit, setDraggingSplit] = useState(false)
@@ -189,16 +229,25 @@ function App() {
   localHomeRef.current = localHome
   const remotePathsByHostRef = useRef<Record<string, string>>({})
   const lastLocalPathRef = useRef<string>('')
+  const listingTokenRef = useRef(0)
+  // Live log tail: the running tail and the latest start request
+  const tailIdRef = useRef<string | null>(null)
+  const tailStartSeqRef = useRef(0)
 
   const getPane = useCallback(
     (paneId: PaneId): PaneState => (paneId === 'left' ? leftPaneRef.current : rightPaneRef.current),
     []
   )
 
+  // Updates the live ref synchronously, so a check right after a patch sees it before the next render.
   const patchPane = useCallback(
-    (paneId: PaneId, updater: Partial<PaneState> | ((prev: PaneState) => PaneState)) => {
-      const setter = paneId === 'left' ? setLeftPane : setRightPane
-      setter((prev) => (typeof updater === 'function' ? updater(prev) : { ...prev, ...updater }))
+    (paneId: PaneId, updater: Partial<PaneState> | ((prev: PaneState) => PaneState)): PaneState => {
+      const ref = paneId === 'left' ? leftPaneRef : rightPaneRef
+      const prev = ref.current
+      const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater }
+      ref.current = next
+      ;(paneId === 'left' ? setLeftPane : setRightPane)(next)
+      return next
     },
     []
   )
@@ -211,10 +260,10 @@ function App() {
 
   const getEndpointTitle = useCallback(
     (endpoint: PaneEndpoint | null): string => {
-      if (!endpoint) return 'Remoto'
-      if (endpoint.kind === 'local') return 'Local'
+      if (!endpoint) return t('app.endpoint.remote')
+      if (endpoint.kind === 'local') return t('app.endpoint.local')
       const h = hostsRef.current.find((x) => x.id === endpoint.hostId)
-      return h?.name || hostStatesRef.current[endpoint.hostId]?.hostName || 'Remoto'
+      return h?.name || hostStatesRef.current[endpoint.hostId]?.hostName || t('app.endpoint.remote')
     },
     []
   )
@@ -239,35 +288,84 @@ function App() {
     []
   )
 
+  const nextListingToken = useCallback(() => ++listingTokenRef.current, [])
+
+  /** Shows a listing of `endpoint` in the pane, unless the pane moved on to another endpoint or request meanwhile. */
+  const commitPaneListing = useCallback(
+    (paneId: PaneId, endpoint: PaneEndpoint, token: number, listing: { path: string; entries: FileEntry[] }) => {
+      const prev = getPane(paneId)
+      if (patchPane(paneId, (p) => applyPaneListing(p, endpoint, token, listing)) === prev) return false
+      if (endpoint.kind === 'local') lastLocalPathRef.current = listing.path
+      else remotePathsByHostRef.current[endpoint.hostId] = listing.path
+      return true
+    },
+    [getPane, patchPane]
+  )
+
+  /**
+   * Lists `targetPath` on `endpoint` into the pane. 'stale': the pane switched endpoints or started a
+   * newer listing meanwhile, and the answer was dropped. `quiet` reports a failure only by the result.
+   */
   const loadPaneDirectory = useCallback(
-    async (paneId: PaneId, endpoint: PaneEndpoint, targetPath?: string) => {
-      patchPane(paneId, { loading: true, error: null })
+    async (
+      paneId: PaneId,
+      endpoint: PaneEndpoint,
+      targetPath?: string,
+      opts?: { quiet?: boolean }
+    ): Promise<'ok' | 'failed' | 'stale'> => {
+      const token = nextListingToken()
+      const before = getPane(paneId)
+      if (patchPane(paneId, (p) => beginPaneListing(p, endpoint, token)) === before) return 'stale'
       try {
         const res = await requestWorker('fs.list', {
           side: endpoint.kind,
           path: targetPath,
           hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
         })
-        if (endpoint.kind === 'local') {
-          lastLocalPathRef.current = res.path
-        } else {
-          remotePathsByHostRef.current[endpoint.hostId] = res.path
-        }
-        patchPane(paneId, {
-          path: res.path,
-          entries: res.entries,
-          selected: new Set(),
-          loading: false,
-          error: null
-        })
+        return commitPaneListing(paneId, endpoint, token, res) ? 'ok' : 'stale'
       } catch (err) {
-        patchPane(paneId, {
-          loading: false,
-          error: err instanceof Error ? err.message : String(err)
-        })
+        const message = opts?.quiet ? null : err instanceof Error ? err.message : String(err)
+        const prev = getPane(paneId)
+        return patchPane(paneId, (p) => failPaneListing(p, endpoint, token, message)) === prev ? 'stale' : 'failed'
       }
     },
-    [patchPane]
+    [commitPaneListing, getPane, nextListingToken, patchPane]
+  )
+
+  /** Why an action on the pane's listing is refused (see `paneActionTarget`). */
+  const describeTargetRefusal = useCallback(
+    (paneId: PaneId, entriesFrom?: PaneEndpoint | null): string => {
+      const pane = getPane(paneId)
+      const endpoint = getEndpointTitle(pane.endpoint)
+      const changed =
+        (entriesFrom != null && !sameEndpoint(entriesFrom, pane.endpoint)) ||
+        (pane.listedEndpoint != null && !sameEndpoint(pane.listedEndpoint, pane.endpoint))
+      return changed ? t('app.pane.listingChanged', { endpoint }) : t('app.pane.listingNotReady', { endpoint })
+    },
+    [getEndpointTitle, getPane]
+  )
+
+  /**
+   * The endpoint an action on the pane's listing goes to. `entriesFrom`: the endpoint the action's
+   * entries were listed from. Throws when the pane no longer shows that listing.
+   */
+  const requireTarget = useCallback(
+    (paneId: PaneId, entriesFrom?: PaneEndpoint | null): PaneEndpoint => {
+      const target = paneActionTarget(getPane(paneId), entriesFrom)
+      if (!target) throw new Error(describeTargetRefusal(paneId, entriesFrom))
+      return target
+    },
+    [describeTargetRefusal, getPane]
+  )
+
+  /** Like `requireTarget`, but reports a refusal as a toast and returns null. */
+  const takeTarget = useCallback(
+    (paneId: PaneId, entriesFrom?: PaneEndpoint | null): PaneEndpoint | null => {
+      const target = paneActionTarget(getPane(paneId), entriesFrom)
+      if (!target) notify(describeTargetRefusal(paneId, entriesFrom), true)
+      return target
+    },
+    [describeTargetRefusal, getPane, notify]
   )
 
   const connectHostById = useCallback(
@@ -288,13 +386,11 @@ function App() {
 
       if (opts?.attachToPane) {
         const ep: PaneEndpoint = { kind: 'remote', hostId }
-        patchPane(opts.attachToPane, {
-          endpoint: ep,
+        patchPane(opts.attachToPane, (prev) => ({
+          ...switchPaneEndpoint(prev, ep, sameEndpoint(prev.endpoint, ep) ? prev.homePath : '.'),
           loading: true,
-          error: null,
-          entries: [],
-          selected: new Set()
-        })
+          error: null
+        }))
         void requestWorker(
           'session.save',
           opts.attachToPane === 'left'
@@ -324,47 +420,39 @@ function App() {
         remotePathsByHostRef.current[hostId] = res.remotePath
 
         const homePath = res.hostState.remoteHome || res.connection.remoteHome || res.remotePath
+        const hostEp: PaneEndpoint = { kind: 'remote', hostId }
+        // Panes showing this host; a pane attached above that moved on to another endpoint meanwhile stays as it is
         const targetPanes = new Set<PaneId>()
-        if (opts?.attachToPane) targetPanes.add(opts.attachToPane)
-
         const leftEp = leftPaneRef.current.endpoint
         const rightEp = rightPaneRef.current.endpoint
-        if (leftEp?.kind === 'remote' && leftEp.hostId === hostId) targetPanes.add('left')
-        if (rightEp?.kind === 'remote' && rightEp.hostId === hostId) targetPanes.add('right')
+        if (sameEndpoint(leftEp, hostEp)) targetPanes.add('left')
+        if (sameEndpoint(rightEp, hostEp)) targetPanes.add('right')
 
         // If user connected from Connections Manager / QuickHub without specifying a pane,
         // and right pane isn't currently connected to another host, attach to right pane automatically
         if (
+          !opts?.attachToPane &&
           targetPanes.size === 0 &&
           (!rightEp || (rightEp.kind === 'remote' && !isEndpointConnected(rightEp, res.hostStates)))
         ) {
           targetPanes.add('right')
-          const ep: PaneEndpoint = { kind: 'remote', hostId }
-          void requestWorker('session.save', { rightEndpoint: ep, lastHostId: hostId }).catch(() => undefined)
+          patchPane('right', (prev) => switchPaneEndpoint(prev, hostEp, homePath))
+          void requestWorker('session.save', { rightEndpoint: hostEp, lastHostId: hostId }).catch(() => undefined)
         }
 
         for (const paneId of targetPanes) {
-          const ep: PaneEndpoint = { kind: 'remote', hostId }
-          patchPane(paneId, {
-            endpoint: ep,
-            homePath,
-            error: null
-          })
+          patchPane(paneId, (prev) => (sameEndpoint(prev.endpoint, hostEp) ? { ...prev, homePath, error: null } : prev))
           if (opts?.overrideRemotePath) {
-            await loadPaneDirectory(paneId, ep, opts.overrideRemotePath)
+            await loadPaneDirectory(paneId, hostEp, opts.overrideRemotePath)
           } else {
-            patchPane(paneId, {
-              path: res.remotePath,
-              entries: res.entries,
-              selected: new Set(),
-              loading: false,
-              error: null
-            })
+            const token = nextListingToken()
+            patchPane(paneId, (prev) => beginPaneListing(prev, hostEp, token))
+            commitPaneListing(paneId, hostEp, token, { path: res.remotePath, entries: res.entries })
           }
         }
 
         if (!opts?.silent) {
-          notify(`Conectado a ${res.hostState.hostName}`)
+          notify(t('app.connection.connected', { host: res.hostState.hostName }))
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -385,13 +473,18 @@ function App() {
         }
         if (!opts?.silent) {
           notify(msg, true)
-          if (profile && /permission denied|authentication|publickey|passphrase|senha/i.test(msg)) {
+          // Raw ssh2/OpenSSH auth errors are English; the worker's own "no password" error is
+          // localized, and the worker runs in the panel's locale (sent with app.bootstrap).
+          const needsCredentials =
+            /permission denied|authentication|publickey|passphrase/i.test(msg) ||
+            (profile !== undefined && msg.includes(t('worker.ssh.passwordMissing', { name: profile.name })))
+          if (profile && needsCredentials) {
             setModal({ kind: 'host', initial: profile, attachToPane: opts?.attachToPane })
           }
         }
       }
     },
-    [getPane, isEndpointConnected, loadPaneDirectory, notify, patchPane]
+    [commitPaneListing, getPane, isEndpointConnected, loadPaneDirectory, nextListingToken, notify, patchPane]
   )
 
   const disconnectHostById = useCallback(
@@ -404,11 +497,11 @@ function App() {
         for (const paneId of ['left', 'right'] as PaneId[]) {
           const ep = getPane(paneId).endpoint
           if (ep?.kind === 'remote' && ep.hostId === hostId) {
-            patchPane(paneId, { entries: [], selected: new Set(), error: null, loading: false })
+            patchPane(paneId, clearPaneListing)
           }
         }
         const hostName = hostsRef.current.find((h) => h.id === hostId)?.name || hostId
-        notify(`Desconectado de ${hostName}`)
+        notify(t('app.connection.disconnected', { host: hostName }))
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
       }
@@ -427,12 +520,7 @@ function App() {
 
       if (endpoint.kind === 'local') {
         const target = lastLocalPathRef.current || localHomeRef.current || undefined
-        patchPane(paneId, {
-          endpoint,
-          homePath: localHomeRef.current,
-          error: null,
-          selected: new Set()
-        })
+        patchPane(paneId, (prev) => switchPaneEndpoint(prev, endpoint, localHomeRef.current))
         await loadPaneDirectory(paneId, endpoint, target)
         return
       }
@@ -440,12 +528,7 @@ function App() {
       const live = hostStatesRef.current[endpoint.hostId]
       if (live?.state === 'connected') {
         const savedPath = remotePathsByHostRef.current[endpoint.hostId] || live.remoteHome || '.'
-        patchPane(paneId, {
-          endpoint,
-          homePath: live.remoteHome || '.',
-          error: null,
-          selected: new Set()
-        })
+        patchPane(paneId, (prev) => switchPaneEndpoint(prev, endpoint, live.remoteHome || '.'))
         await loadPaneDirectory(paneId, endpoint, savedPath)
       } else {
         await connectHostById(endpoint.hostId, { attachToPane: paneId })
@@ -500,7 +583,7 @@ function App() {
 
     void (async () => {
       try {
-        const boot = await requestWorker('app.bootstrap')
+        const boot = await requestWorker('app.bootstrap', { locale: getLocale() })
         setLocalHome(boot.localHome)
         localHomeRef.current = boot.localHome
         setSettings(boot.settings)
@@ -563,11 +646,10 @@ function App() {
         lastLocalPathRef.current = initialLocalPath
 
         const initPane = async (paneId: PaneId, ep: PaneEndpoint | null) => {
-          patchPane(paneId, {
-            endpoint: ep,
-            showHidden: boot.settings.showHiddenFiles,
-            homePath: ep?.kind === 'local' ? boot.localHome : '.'
-          })
+          patchPane(paneId, (prev) => ({
+            ...switchPaneEndpoint(prev, ep, ep?.kind === 'local' ? boot.localHome : '.'),
+            showHidden: boot.settings.showHiddenFiles
+          }))
           if (!ep) return
 
           if (ep.kind === 'local') {
@@ -672,7 +754,7 @@ function App() {
     const next = !syncBrowsing
     setSyncBrowsing(next)
     void requestWorker('session.save', { syncBrowsing: next }).catch(() => undefined)
-    notify(next ? 'Navegação sincronizada (🔗) ativada' : 'Navegação sincronizada desativada')
+    notify(next ? t('app.sync.enabled') : t('app.sync.disabled'))
   }
 
   const navigatePane = useCallback(
@@ -688,90 +770,107 @@ function App() {
       if (syncBrowsing && relativeAction) {
         const otherId = otherPaneId(paneId)
         const other = getPane(otherId)
-        if (other.endpoint && isEndpointConnected(other.endpoint) && other.path) {
+        const otherEp = paneActionTarget(other)
+        if (otherEp && isEndpointConnected(otherEp) && other.path) {
           const mirror =
             relativeAction.kind === 'enter'
               ? posixJoin(other.path, relativeAction.name)
               : posixDirname(other.path)
-          try {
-            const res = await requestWorker('fs.list', {
-              side: other.endpoint.kind,
-              path: mirror,
-              hostId: other.endpoint.kind === 'remote' ? other.endpoint.hostId : undefined
-            })
-            if (other.endpoint.kind === 'local') lastLocalPathRef.current = res.path
-            else remotePathsByHostRef.current[other.endpoint.hostId] = res.path
-            patchPane(otherId, { path: res.path, entries: res.entries, selected: new Set() })
-          } catch {
-            const otherName = getEndpointTitle(other.endpoint)
+          if ((await loadPaneDirectory(otherId, otherEp, mirror, { quiet: true })) === 'failed') {
+            const otherName = getEndpointTitle(otherEp)
             notify(
               relativeAction.kind === 'enter'
-                ? `Sync: pasta "${relativeAction.name}" não existe em ${otherName}`
-                : `Sync: não foi possível subir pasta em ${otherName}`
+                ? t('app.sync.folderMissing', { name: relativeAction.name, endpoint: otherName })
+                : t('app.sync.cannotGoUp', { endpoint: otherName })
             )
           }
         }
       }
     },
-    [getEndpointTitle, getPane, isEndpointConnected, loadPaneDirectory, notify, patchPane, syncBrowsing]
+    [getEndpointTitle, getPane, isEndpointConnected, loadPaneDirectory, notify, syncBrowsing]
   )
 
   const openImagePreview = useCallback(
-    async (paneId: PaneId, entry: { path: string; name: string }) => {
-      const pane = getPane(paneId)
-      if (!pane.endpoint) return
+    async (paneId: PaneId, entry: { path: string; name: string }, entriesFrom: PaneEndpoint | null) => {
+      const endpoint = takeTarget(paneId, entriesFrom)
+      if (!endpoint) return
       try {
         const img = await requestWorker('preview.readImage', {
-          side: pane.endpoint.kind,
+          side: endpoint.kind,
           path: entry.path,
-          hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+          hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
         })
-        setPreviewState({ paneId, image: img })
+        setPreviewState({ paneId, from: endpoint, image: img })
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
       }
     },
-    [getPane, notify]
+    [notify, takeTarget]
   )
 
+  /** Stops the running tail, and one whose start is still in flight once it answers. */
+  const stopActiveTail = useCallback(() => {
+    tailStartSeqRef.current++
+    const id = tailIdRef.current
+    tailIdRef.current = null
+    if (id) void requestWorker('tail.stop', { tailId: id }).catch(() => undefined)
+  }, [])
+
   const openLogTail = useCallback(
-    async (paneId: PaneId, entry: { path: string; name: string }) => {
-      const pane = getPane(paneId)
-      if (!pane.endpoint) return
-      if (tailSession) {
-        void requestWorker('tail.stop', { tailId: tailSession.tailId }).catch(() => undefined)
-      }
+    async (paneId: PaneId, entry: { path: string; name: string }, entriesFrom: PaneEndpoint | null) => {
+      const endpoint = takeTarget(paneId, entriesFrom)
+      if (!endpoint) return
+      stopActiveTail()
+      const seq = tailStartSeqRef.current
       try {
         const res = await requestWorker('tail.start', {
-          side: pane.endpoint.kind,
+          side: endpoint.kind,
           path: entry.path,
-          hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined,
+          hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined,
           lines: 200
         })
-        setTailSession({ tailId: res.tailId, side: pane.endpoint.kind, path: entry.path, name: entry.name })
+        // Closed, replaced by a newer tail, or the panel went away while it started
+        if (seq !== tailStartSeqRef.current) {
+          void requestWorker('tail.stop', { tailId: res.tailId }).catch(() => undefined)
+          return
+        }
+        tailIdRef.current = res.tailId
+        setTailSession({ tailId: res.tailId, side: endpoint.kind, path: entry.path, name: entry.name })
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
       }
     },
-    [getPane, notify, tailSession]
+    [notify, stopActiveTail, takeTarget]
   )
 
   const closeLogTail = useCallback(() => {
-    if (!tailSession) return
-    const id = tailSession.tailId
+    stopActiveTail()
     setTailSession(null)
-    void requestWorker('tail.stop', { tailId: id }).catch(() => undefined)
-  }, [tailSession])
+  }, [stopActiveTail])
+
+  // A live tail (`tail -F` on the host) must not outlive the panel. Orca tells a panel nothing about
+  // being closed or hidden, so stop it when the page goes away and when the app unmounts.
+  useEffect(() => {
+    const onPageHide = () => {
+      stopActiveTail()
+      setTailSession(null)
+    }
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      window.removeEventListener('pagehide', onPageHide)
+      stopActiveTail()
+    }
+  }, [stopActiveTail])
 
   const openEditorForEntry = useCallback(
-    async (paneId: PaneId, entry: FileEntry, forceText = false) => {
-      const pane = getPane(paneId)
-      if (!pane.endpoint) return
+    async (paneId: PaneId, entry: FileEntry, forceText: boolean, entriesFrom: PaneEndpoint | null) => {
+      const endpoint = takeTarget(paneId, entriesFrom)
+      if (!endpoint) return
       try {
         const payload = await requestWorker('editor.read', {
-          side: pane.endpoint.kind,
+          side: endpoint.kind,
           path: entry.path,
-          hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined,
+          hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined,
           forceText
         })
         setEditorState({ paneId, file: payload })
@@ -779,54 +878,56 @@ function App() {
         notify(err instanceof Error ? err.message : String(err), true)
       }
     },
-    [getPane, notify]
+    [notify, takeTarget]
   )
 
-  const dispatchEnqueue = useCallback(
-    async (
-      fromPane: PaneId,
-      entries: FileEntry[],
-      priority: TransferPriority = 'normal',
-      renameMap?: Record<string, string>,
-      backupBeforeOverwrite = false
-    ) => {
-      const srcPane = getPane(fromPane)
-      const dstPane = getPane(otherPaneId(fromPane))
-      const srcEp = srcPane.endpoint
-      const dstEp = dstPane.endpoint
+  /** Copies `items` from the source pane's listing into the other pane's folder (see `TransferPlan`). */
+  const planTransfer = useCallback(
+    (fromPane: PaneId, entriesFrom: PaneEndpoint | null): TransferPlan | null => {
+      const toPane = otherPaneId(fromPane)
+      const srcEp = getPane(fromPane).endpoint
+      const dstEp = getPane(toPane).endpoint
       const direction = computeDirection(srcEp, dstEp)
-
       if (!srcEp || !dstEp || !direction) {
-        notify('Selecione ao menos um servidor remoto para transferir arquivos.', true)
-        return
+        notify(t('app.transfer.needRemote'), true)
+        return null
       }
       if (!isEndpointConnected(srcEp) || !isEndpointConnected(dstEp)) {
-        notify('Conecte os servidores envolvidos antes de transferir arquivos.', true)
-        return
+        notify(t('app.transfer.needConnected'), true)
+        return null
       }
-      if (!entries.length) return
+      const source = takeTarget(fromPane, entriesFrom)
+      const target = source && takeTarget(toPane)
+      if (!source || !target) return null
+      const dstPane = getPane(toPane)
+      return { direction, source, target, targetDir: dstPane.path || dstPane.homePath || '.' }
+    },
+    [computeDirection, getPane, isEndpointConnected, notify, takeTarget]
+  )
 
-      const targetDir = dstPane.path || dstPane.homePath || '.'
-      const sourceHostId = srcEp.kind === 'remote' ? srcEp.hostId : undefined
-      const targetHostId = dstEp.kind === 'remote' ? dstEp.hostId : undefined
-      const primaryHostId = targetHostId || sourceHostId
-
+  const enqueuePlan = useCallback(
+    async (
+      plan: TransferPlan,
+      items: TransferItem[],
+      opts: {
+        priority?: TransferPriority
+        renameMap?: Record<string, string>
+        backupBeforeOverwrite?: boolean
+        fromFinder?: boolean
+      } = {}
+    ) => {
+      if (!items.length) return
       try {
         const res = await requestWorker('transfers.enqueue', {
-          hostId: primaryHostId,
-          direction,
-          sourceSide: srcEp.kind,
-          sourceHostId,
-          targetSide: dstEp.kind,
-          targetHostId,
-          priority,
-          items: entries.map((e) => ({
+          ...transferEndpoints(plan),
+          priority: opts.priority || 'normal',
+          items: items.map((e) => ({
             sourcePath: e.path,
-            targetDir,
+            targetDir: plan.targetDir,
             isDirectory: e.isDirectory,
             name: e.name,
-            targetName: renameMap?.[e.path],
-            backupBeforeOverwrite,
+            targetName: opts.renameMap?.[e.path],
+            backupBeforeOverwrite: Boolean(opts.backupBeforeOverwrite),
             size: e.size
           }))
         })
@@ -834,54 +935,52 @@ function App() {
         if (layout === 'split') {
           setDrawerOpen(true)
         }
+        if (opts.fromFinder) {
+          notify(t('app.finder.queued', { count: items.length }))
+          return
+        }
         const dirLabel =
-          direction === 'remote-to-remote'
-            ? `${getEndpointTitle(srcEp)} → ${getEndpointTitle(dstEp)} ⇄`
-            : direction === 'upload'
-              ? 'Upload ↑'
-              : 'Download ↓'
-        notify(`${entries.length} item(ns) na fila (${dirLabel})`)
+          plan.direction === 'remote-to-remote'
+            ? `${getEndpointTitle(plan.source)} → ${getEndpointTitle(plan.target)} ⇄`
+            : plan.direction === 'upload'
+              ? `${t('app.transfer.upload')} ↑`
+              : `${t('app.transfer.download')} ↓`
+        notify(t('app.transfer.queued', { count: items.length, direction: dirLabel }))
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
       }
     },
-    [computeDirection, getEndpointTitle, getPane, isEndpointConnected, layout, notify]
+    [getEndpointTitle, layout, notify]
   )
 
-  const enqueueTransfer = useCallback(
-    async (fromPane: PaneId, entries: FileEntry[], priority: TransferPriority = 'normal') => {
-      const srcPane = getPane(fromPane)
-      const dstPane = getPane(otherPaneId(fromPane))
-      const srcEp = srcPane.endpoint
-      const dstEp = dstPane.endpoint
-      const direction = computeDirection(srcEp, dstEp)
+  const diffForPlan = useCallback(
+    (plan: TransferPlan, conflict: TransferConflict) =>
+      requestWorker('transfers.diffConflict', {
+        ...transferEndpoints(plan),
+        sourcePath: conflict.sourcePath,
+        targetPath: conflict.targetPath
+      }),
+    []
+  )
 
-      if (!srcEp || !dstEp || !direction) {
-        notify('Selecione ao menos um servidor remoto para transferir arquivos.', true)
-        return
-      }
-      if (!isEndpointConnected(srcEp) || !isEndpointConnected(dstEp)) {
-        notify('Conecte os servidores envolvidos antes de transferir arquivos.', true)
-        return
-      }
-      if (!entries.length) return
-
-      const targetDir = dstPane.path || dstPane.homePath || '.'
-      const sourceHostId = srcEp.kind === 'remote' ? srcEp.hostId : undefined
-      const targetHostId = dstEp.kind === 'remote' ? dstEp.hostId : undefined
-      const primaryHostId = targetHostId || sourceHostId
-
+  /**
+   * Checks the plan's target for name clashes; without any, runs `run(items)`. With some, the
+   * conflict dialog decides: overwrite (optionally keeping a .bak), rename, or skip the clashing items.
+   */
+  const runWithConflictCheck = useCallback(
+    async (
+      plan: TransferPlan,
+      items: TransferItem[],
+      run: (items: TransferItem[], renameMap?: Record<string, string>, backupBeforeOverwrite?: boolean) => Promise<void>,
+      diff: (conflict: TransferConflict) => Promise<ConflictDiffResult>
+    ) => {
+      if (!items.length) return
       try {
         const check = await requestWorker('transfers.checkConflicts', {
-          hostId: primaryHostId,
-          direction,
-          sourceSide: srcEp.kind,
-          sourceHostId,
-          targetSide: dstEp.kind,
-          targetHostId,
-          items: entries.map((e) => ({
+          ...transferEndpoints(plan),
+          items: items.map((e) => ({
             sourcePath: e.path,
-            targetDir,
+            targetDir: plan.targetDir,
             isDirectory: e.isDirectory,
             name: e.name,
             size: e.size,
@@ -889,78 +988,71 @@ function App() {
           }))
         })
         if (check.conflicts.length > 0) {
+          const conflicting = new Set(check.conflicts.map((c) => c.sourcePath))
           setModal({
             kind: 'conflict',
-            fromPane,
-            direction,
-            sourceLabel: getEndpointTitle(srcEp),
-            targetLabel: getEndpointTitle(dstEp),
-            entries,
+            direction: plan.direction,
+            sourceLabel: getEndpointTitle(plan.source),
+            targetLabel: getEndpointTitle(plan.target),
+            totalCount: items.length,
             conflicts: check.conflicts,
-            priority
+            diff,
+            overwrite: (backupBeforeOverwrite) => run(items, undefined, backupBeforeOverwrite),
+            rename: (customNames) => run(items, customNames, false),
+            skip: () => run(items.filter((e) => !conflicting.has(e.path)))
           })
           return
         }
-        await dispatchEnqueue(fromPane, entries, priority)
+        await run(items)
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
       }
     },
-    [computeDirection, dispatchEnqueue, getEndpointTitle, getPane, isEndpointConnected, notify]
+    [getEndpointTitle, notify]
   )
 
-  const uploadExternalFinderFiles = useCallback(
-    async (targetPaneId: PaneId, fileList: FileList) => {
-      const targetPane = getPane(targetPaneId)
-      if (!targetPane.endpoint || targetPane.endpoint.kind !== 'remote' || !isEndpointConnected(targetPane.endpoint)) {
-        notify('Conecte-se a um host remoto antes de arrastar arquivos do Finder.', true)
-        return
-      }
-      const targetHostId = targetPane.endpoint.hostId
-      const files = Array.from(fileList)
-      if (!files.length) return
+  /** `entriesFrom`: the endpoint `entries` were listed from; the transfer is refused if the pane moved on. */
+  const enqueueTransfer = useCallback(
+    async (
+      fromPane: PaneId,
+      entries: FileEntry[],
+      priority: TransferPriority,
+      entriesFrom: PaneEndpoint | null
+    ) => {
+      const plan = planTransfer(fromPane, entriesFrom)
+      if (!plan || !entries.length) return
+      await runWithConflictCheck(
+        plan,
+        entries,
+        (items, renameMap, backupBeforeOverwrite) =>
+          enqueuePlan(plan, items, { priority, renameMap, backupBeforeOverwrite }),
+        (conflict) => diffForPlan(plan, conflict)
+      )
+    },
+    [diffForPlan, enqueuePlan, planTransfer, runWithConflictCheck]
+  )
 
-      // Path A: Electron exposes native File.path -> use full TransferManager queue + conflict check
-      const withNativePaths = files as Array<File & { path?: string }>
-      const targetDir = targetPane.path || targetPane.homePath || '.'
-      if (withNativePaths.every((f) => typeof f.path === 'string' && f.path.length > 0)) {
-        try {
-          const res = await requestWorker('transfers.enqueue', {
-            hostId: targetHostId,
-            direction: 'upload',
-            sourceSide: 'local',
-            targetSide: 'remote',
-            targetHostId,
-            priority: 'normal',
-            items: withNativePaths.map((f) => ({
-              sourcePath: f.path!,
-              targetDir,
-              isDirectory: false,
-              name: f.name,
-              backupBeforeOverwrite: true,
-              size: f.size
-            }))
-          })
-          setTransfers(res.snapshot)
-          if (layout === 'split') setDrawerOpen(true)
-          notify(`${withNativePaths.length} arquivo(s) do Finder na fila`)
-        } catch (err) {
-          notify(err instanceof Error ? err.message : String(err), true)
-        }
-        return
-      }
-
-      // Path B: Isolated sandbox frame -> stay safely under Orca's 64 KiB JSON request limit & pipeline writes
+  /** Uploads dropped files through the panel (no local path available), each under its target name. */
+  const uploadFileBlobs = useCallback(
+    async (
+      targetPaneId: PaneId,
+      plan: TransferPlan,
+      uploads: { file: File; name: string }[],
+      backupBeforeOverwrite: boolean
+    ) => {
+      if (!uploads.length) return
+      const hostId = plan.target.kind === 'remote' ? plan.target.hostId : undefined
+      // Stay safely under Orca's 64 KiB JSON request limit & pipeline writes
       const CHUNK = 40 * 1024
       let uploaded = 0
       try {
-        for (const file of files) {
-          notify(`Enviando do Finder: ${file.name}...`)
+        for (const { file, name } of uploads) {
+          notify(t('app.finder.uploading', { name }))
           const init = await requestWorker('fs.uploadChunkInit', {
-            hostId: targetHostId,
-            targetDir,
-            name: file.name,
-            backupBeforeOverwrite: true
+            hostId,
+            targetDir: plan.targetDir,
+            name,
+            backupBeforeOverwrite
           })
           try {
             const buf = new Uint8Array(await file.arrayBuffer())
@@ -992,13 +1084,79 @@ function App() {
             throw innerErr
           }
         }
-        notify(`${uploaded} arquivo(s) enviado(s) do Finder para ${targetDir}`)
+        notify(t('app.finder.uploaded', { count: uploaded, dir: plan.targetDir }))
         await refreshPane(targetPaneId)
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), true)
       }
     },
-    [getPane, isEndpointConnected, layout, notify, refreshPane]
+    [notify, refreshPane]
+  )
+
+  /**
+   * Files dropped from the Finder go through the same conflict check as every other upload.
+   * `droppedOn`: the endpoint the target pane listed when the files were dropped.
+   */
+  const uploadExternalFinderFiles = useCallback(
+    async (targetPaneId: PaneId, fileList: FileList, droppedOn: PaneEndpoint | null) => {
+      const targetPane = getPane(targetPaneId)
+      if (!targetPane.endpoint || targetPane.endpoint.kind !== 'remote' || !isEndpointConnected(targetPane.endpoint)) {
+        notify(t('app.finder.needRemote'), true)
+        return
+      }
+      const target = takeTarget(targetPaneId, droppedOn)
+      if (!target) return
+      const files = Array.from(fileList)
+      if (!files.length) return
+      const plan: TransferPlan = {
+        direction: 'upload',
+        source: { kind: 'local' },
+        target,
+        targetDir: targetPane.path || targetPane.homePath || '.'
+      }
+
+      // Path A: Electron exposes native File.path -> full TransferManager queue
+      const withNativePaths = files as Array<File & { path?: string }>
+      if (withNativePaths.every((f) => typeof f.path === 'string' && f.path.length > 0)) {
+        await runWithConflictCheck(
+          plan,
+          withNativePaths.map((f) => ({
+            path: f.path!,
+            name: f.name,
+            isDirectory: false,
+            size: f.size,
+            mtimeMs: f.lastModified
+          })),
+          (items, renameMap, backupBeforeOverwrite) =>
+            enqueuePlan(plan, items, { renameMap, backupBeforeOverwrite, fromFinder: true }),
+          (conflict) => diffForPlan(plan, conflict)
+        )
+        return
+      }
+
+      // Path B: isolated frame without File.path -> the panel uploads the file contents in chunks.
+      // The conflict dialog shows the file by name; a dropped file has no local path to diff against.
+      const fileByItem = new Map<TransferItem, File>()
+      const items = files.map((f) => {
+        const item: TransferItem = { path: f.name, name: f.name, isDirectory: false, size: f.size, mtimeMs: f.lastModified }
+        fileByItem.set(item, f)
+        return item
+      })
+      await runWithConflictCheck(
+        plan,
+        items,
+        async (chosen, renameMap, backupBeforeOverwrite) => {
+          void uploadFileBlobs(
+            targetPaneId,
+            plan,
+            chosen.map((item) => ({ file: fileByItem.get(item)!, name: renameMap?.[item.path] || item.name })),
+            Boolean(backupBeforeOverwrite)
+          )
+        },
+        () => Promise.reject(new Error(t('app.finder.diffUnavailable')))
+      )
+    },
+    [diffForPlan, enqueuePlan, getPane, isEndpointConnected, notify, runWithConflictCheck, takeTarget, uploadFileBlobs]
   )
 
   const handleTransferAction = useCallback(
@@ -1033,9 +1191,14 @@ function App() {
           : rightPaneRef.current.endpoint?.kind === 'local'
             ? 'right'
             : 'left'
-      patchPane(localPaneId, { endpoint: { kind: 'local' }, homePath: localHomeRef.current })
-      await loadPaneDirectory(localPaneId, { kind: 'local' }, workspaceHint.localPath)
-      notify(`Local sincronizado com ${workspaceHint.workspaceName || 'workspace'}`)
+      const localEp: PaneEndpoint = { kind: 'local' }
+      patchPane(localPaneId, (prev) => switchPaneEndpoint(prev, localEp, localHomeRef.current))
+      await loadPaneDirectory(localPaneId, localEp, workspaceHint.localPath)
+      notify(
+        t('app.workspace.localSynced', {
+          workspace: workspaceHint.workspaceName || t('app.workspace.fallbackName')
+        })
+      )
     }
     if (workspaceHint.hostId) {
       const host = hostsRef.current.find((h) => h.id === workspaceHint.hostId)
@@ -1048,7 +1211,7 @@ function App() {
       }
     }
     if (!workspaceHint.localPath && !workspaceHint.hostId) {
-      notify('Nenhum workspace focado na Orca para sincronizar.')
+      notify(t('app.workspace.noneFocused'))
     }
   }
 
@@ -1076,20 +1239,23 @@ function App() {
     for (const paneId of ['left', 'right'] as PaneId[]) {
       const ep = getPane(paneId).endpoint
       if (ep?.kind === 'remote' && ep.hostId === hostId) {
-        patchPane(paneId, { endpoint: paneId === 'left' ? { kind: 'local' } : null, entries: [] })
+        const next: PaneEndpoint | null = paneId === 'left' ? { kind: 'local' } : null
+        patchPane(paneId, (prev) => switchPaneEndpoint(prev, next, next ? localHomeRef.current : '.'))
+        if (next) void loadPaneDirectory(paneId, next, lastLocalPathRef.current || localHomeRef.current || undefined)
       }
     }
-    notify('Conexão removida')
+    notify(t('app.hosts.removed'))
   }
 
   const handleToggleBookmark = async (paneId: PaneId) => {
     const pane = getPane(paneId)
-    if (!pane.endpoint || !pane.path) return
+    const endpoint = paneActionTarget(pane)
+    if (!endpoint || !pane.path) return
     const res = await requestWorker('bookmarks.toggle', {
-      side: pane.endpoint.kind,
+      side: endpoint.kind,
       path: pane.path,
       label: posixBasename(pane.path) || pane.path,
-      hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+      hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
     })
     setBookmarks(res.bookmarks)
   }
@@ -1101,7 +1267,7 @@ function App() {
         hostsRef.current = r.hosts
         setHostStates(r.hostStates)
         hostStatesRef.current = r.hostStates
-        notify(`${r.hosts.length} host(s) atualizado(s)`)
+        notify(t('app.hosts.refreshed', { count: r.hosts.length }))
       })
       .catch((err) => notify(err instanceof Error ? err.message : String(err), true))
   }, [notify])
@@ -1152,8 +1318,8 @@ function App() {
       pct,
       label:
         running.length === 1
-          ? `${sym} ${running[0].name} (${pct}%)`
-          : `${running.length} transferindo (${pct}%)`
+          ? `${sym} ${t('app.transfers.runningOne', { name: running[0].name, percent: pct })}`
+          : t('app.transfers.runningMany', { count: running.length, percent: pct })
     }
   }, [transfers.items])
 
@@ -1184,67 +1350,74 @@ function App() {
   const canTransferLeftToRight = Boolean(leftToRightDir && leftConnected && rightConnected)
   const canTransferRightToLeft = Boolean(rightToLeftDir && leftConnected && rightConnected)
 
+  // Context menu actions go to the endpoint its entries were listed from, or are refused
+  const menuFrom = contextMenu?.from ?? null
+  const openPaneModal = (paneId: PaneId, make: (endpoint: PaneEndpoint, path: string) => PaneModal) => {
+    const endpoint = takeTarget(paneId, menuFrom)
+    if (endpoint) setModal(make(endpoint, getPane(paneId).path))
+  }
   const contextCallbacks = {
     onClose: () => setContextMenu(null),
     onOpenFolder: (paneId: PaneId, entry: FileEntry) => {
-      void navigatePane(paneId, entry.path, { kind: 'enter', name: entry.name })
+      if (takeTarget(paneId, menuFrom)) void navigatePane(paneId, entry.path, { kind: 'enter', name: entry.name })
     },
     onTransfer: (paneId: PaneId, entries: FileEntry[], priority: 'high' | 'normal' = 'normal') => {
-      void enqueueTransfer(paneId, entries, priority)
+      void enqueueTransfer(paneId, entries, priority, menuFrom)
     },
     onEdit: (paneId: PaneId, entry: FileEntry, forceText = false) => {
-      void openEditorForEntry(paneId, entry, forceText)
+      void openEditorForEntry(paneId, entry, forceText, menuFrom)
     },
     onPreviewImage: (paneId: PaneId, entry: FileEntry) => {
-      void openImagePreview(paneId, entry)
+      void openImagePreview(paneId, entry, menuFrom)
     },
     onTailLog: (paneId: PaneId, entry: FileEntry) => {
-      void openLogTail(paneId, entry)
+      void openLogTail(paneId, entry, menuFrom)
     },
     onCompress: (paneId: PaneId, entries: FileEntry[], format: ArchiveFormat) => {
-      const ep = getPane(paneId).endpoint
-      if (!ep) return
-      setModal({ kind: 'compress', paneId, side: ep.kind, entries, defaultFormat: format })
+      openPaneModal(paneId, (endpoint, path) => ({
+        kind: 'compress',
+        paneId,
+        side: endpoint.kind,
+        endpoint,
+        path,
+        entries,
+        defaultFormat: format
+      }))
     },
     onExtract: (paneId: PaneId, entry: FileEntry, createSubfolder: boolean) => {
-      const pane = getPane(paneId)
-      if (!pane.endpoint) return
-      notify(`Descompactando ${entry.name}...`)
+      const endpoint = takeTarget(paneId, menuFrom)
+      if (!endpoint) return
+      notify(t('app.extract.running', { name: entry.name }))
       void requestWorker('fs.extract', {
-        side: pane.endpoint.kind,
+        side: endpoint.kind,
         archivePath: entry.path,
-        destinationDir: pane.path,
+        destinationDir: getPane(paneId).path,
         createSubfolder,
-        hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+        hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
       })
         .then(async (res) => {
-          notify(`Extraído em ${res.extractedTo}`)
+          notify(t('app.extract.done', { path: res.extractedTo }))
           await refreshPane(paneId)
         })
         .catch((err) => notify(err instanceof Error ? err.message : String(err), true))
     },
     onNewFolder: (paneId: PaneId) => {
-      const ep = getPane(paneId).endpoint
-      if (ep) setModal({ kind: 'mkdir', paneId, side: ep.kind })
+      openPaneModal(paneId, (endpoint, path) => ({ kind: 'mkdir', paneId, side: endpoint.kind, endpoint, path }))
     },
     onNewFile: (paneId: PaneId) => {
-      const ep = getPane(paneId).endpoint
-      if (ep) setModal({ kind: 'newFile', paneId, side: ep.kind })
+      openPaneModal(paneId, (endpoint, path) => ({ kind: 'newFile', paneId, side: endpoint.kind, endpoint, path }))
     },
     onRename: (paneId: PaneId, entry: FileEntry) => {
-      const ep = getPane(paneId).endpoint
-      if (ep) setModal({ kind: 'rename', paneId, side: ep.kind, entry })
+      openPaneModal(paneId, (endpoint, path) => ({ kind: 'rename', paneId, side: endpoint.kind, endpoint, path, entry }))
     },
     onChmod: (paneId: PaneId, entry: FileEntry) => {
-      const ep = getPane(paneId).endpoint
-      if (ep) setModal({ kind: 'chmod', paneId, side: ep.kind, entry })
+      openPaneModal(paneId, (endpoint, path) => ({ kind: 'chmod', paneId, side: endpoint.kind, endpoint, path, entry }))
     },
     onCopyPath: (entry: FileEntry) => {
-      void navigator.clipboard?.writeText(entry.path).then(() => notify('Caminho copiado'))
+      void navigator.clipboard?.writeText(entry.path).then(() => notify(t('app.copyPath.done')))
     },
     onDelete: (paneId: PaneId, entries: FileEntry[]) => {
-      const ep = getPane(paneId).endpoint
-      if (ep) setModal({ kind: 'delete', paneId, side: ep.kind, entries })
+      openPaneModal(paneId, (endpoint, path) => ({ kind: 'delete', paneId, side: endpoint.kind, endpoint, path, entries }))
     },
     onRefresh: (paneId: PaneId) => void refreshPane(paneId),
     canTransfer: contextMenu
@@ -1255,14 +1428,15 @@ function App() {
   }
 
   const handleOpenSearchResult = useCallback(
-    async (paneId: PaneId, res: SearchResultEntry) => {
+    async (paneId: PaneId, res: SearchResultEntry, searchedOn: PaneEndpoint | null) => {
+      if (!takeTarget(paneId, searchedOn)) return
       if (res.isDirectory) {
         await navigatePane(paneId, res.path)
         return
       }
       await navigatePane(paneId, res.parentDir)
       if (res.isImage) {
-        await openImagePreview(paneId, { path: res.path, name: res.name })
+        await openImagePreview(paneId, { path: res.path, name: res.name }, searchedOn)
       } else if (res.isEditableText) {
         await openEditorForEntry(
           paneId,
@@ -1280,11 +1454,12 @@ function App() {
             archiveType: null,
             isEditableText: true
           },
-          false
+          false,
+          searchedOn
         )
       }
     },
-    [navigatePane, openEditorForEntry, openImagePreview]
+    [navigatePane, openEditorForEntry, openImagePreview, takeTarget]
   )
 
   const buildPaneElement = (paneId: PaneId) => {
@@ -1300,13 +1475,15 @@ function App() {
     const narrow = paneId === 'left' ? leftPaneNarrow : rightPaneNarrow
     const hostId = ep?.kind === 'remote' ? ep.hostId : undefined
     const profile = hostId ? hosts.find((h) => h.id === hostId) : undefined
+    // The endpoint the shown entries were listed from; actions on them are checked against it
+    const from = paneActionTarget(pane)
 
     const transferLabel =
       transferDir === 'remote-to-remote'
-        ? `Enviar para ${otherTitle}`
+        ? t('app.pane.sendTo', { target: otherTitle })
         : transferDir === 'download'
-          ? 'Baixar para Local'
-          : `Enviar para ${otherTitle}`
+          ? t('app.pane.downloadToLocal')
+          : t('app.pane.sendTo', { target: otherTitle })
     const transferIcon: 'upload' | 'download' | 'arrows-up-down' =
       transferDir === 'remote-to-remote'
         ? 'arrows-up-down'
@@ -1349,9 +1526,9 @@ function App() {
         onSelectChange={(next) => patchPane(paneId, { selected: next })}
         onOpenEntry={(entry) => {
           if (entry.isDirectory) void navigatePane(paneId, entry.path, { kind: 'enter', name: entry.name })
-          else if (entry.isImage) void openImagePreview(paneId, entry)
-          else if (entry.isEditableText) void openEditorForEntry(paneId, entry, false)
-          else if (canTransfer) void enqueueTransfer(paneId, [entry])
+          else if (entry.isImage) void openImagePreview(paneId, entry, from)
+          else if (entry.isEditableText) void openEditorForEntry(paneId, entry, false, from)
+          else if (canTransfer) void enqueueTransfer(paneId, [entry], 'normal', from)
         }}
         onContextMenu={(e, entries) =>
           setContextMenu({
@@ -1360,13 +1537,14 @@ function App() {
             paneId,
             transferLabel,
             transferIcon,
-            entries
+            entries,
+            from
           })
         }
-        onTransferSelected={(entries) => void enqueueTransfer(paneId, entries)}
-        onDropFromOtherPane={(entries) => void enqueueTransfer(otherId, entries)}
+        onTransferSelected={(entries) => void enqueueTransfer(paneId, entries, 'normal', from)}
+        onDropFromOtherPane={(entries, draggedFrom) => void enqueueTransfer(otherId, entries, 'normal', draggedFrom)}
         onDropExternalFiles={
-          side === 'remote' ? (files) => void uploadExternalFinderFiles(paneId, files) : undefined
+          side === 'remote' ? (files) => void uploadExternalFinderFiles(paneId, files, from) : undefined
         }
         onRecursiveSearch={(q) =>
           requestWorker('fs.search', {
@@ -1376,26 +1554,28 @@ function App() {
             hostId
           })
         }
-        onOpenSearchResult={(res) => void handleOpenSearchResult(paneId, res)}
+        onOpenSearchResult={(res) => void handleOpenSearchResult(paneId, res, from)}
         canTransfer={canTransfer}
         disconnectedAction={
           profile
             ? {
                 label: profile.needsSshBinding
-                  ? `Vincular SSH em ${profile.name}`
-                  : `Conectar a ${profile.name}`,
+                  ? t('app.pane.bindSsh', { host: profile.name })
+                  : t('app.pane.connectTo', { host: profile.name }),
                 hint: profile.needsSshBinding
-                  ? `Servidor Orca Remoto encontrado via VPN (${profile.hostname || 'endpoint'}). Configure o vínculo SSH uma vez para navegar via SFTP.`
-                  : `Pronto para abrir ponte SFTP em ${profile.name} (${profile.sourceLabel}).`,
+                  ? t('app.pane.bindSshHint', {
+                      endpoint: profile.hostname || t('app.pane.endpointFallback')
+                    })
+                  : t('app.pane.readyHint', { host: profile.name, source: profile.sourceLabel }),
                 onClick: () => void connectHostById(profile.id, { attachToPane: paneId }),
-                secondaryLabel: 'Gerenciar hosts',
+                secondaryLabel: t('app.pane.manageHosts'),
                 onSecondaryClick: () => setConnectionsOpen(true)
               }
             : {
-                label: 'Gerenciar conexões',
-                hint: 'Escolha um servidor no título acima ou configure uma nova conexão SSH/SFTP.',
+                label: t('app.pane.manageConnections'),
+                hint: t('app.pane.noEndpointHint'),
                 onClick: () => setConnectionsOpen(true),
-                secondaryLabel: 'Nova conexão',
+                secondaryLabel: t('app.pane.newConnection'),
                 onSecondaryClick: () => setModal({ kind: 'host', attachToPane: paneId })
               }
         }
@@ -1406,10 +1586,10 @@ function App() {
   const leftPaneEl = buildPaneElement('left')
   const rightPaneEl = buildPaneElement('right')
 
-  const leftTabLabel = leftPane.endpoint?.kind === 'remote' ? leftTitle : 'Local'
-  const rightTabLabel = rightPane.endpoint?.kind === 'remote' ? rightTitle : rightPane.endpoint?.kind === 'local' ? 'Local' : 'Remoto'
+  const leftTabLabel = leftPane.endpoint?.kind === 'remote' ? leftTitle : t('app.endpoint.local')
+  const rightTabLabel = rightPane.endpoint?.kind === 'remote' ? rightTitle : rightPane.endpoint?.kind === 'local' ? t('app.endpoint.local') : t('app.endpoint.remote')
   const activeTabLabel =
-    activeTab === 'local' ? leftTabLabel : activeTab === 'remote' ? rightTabLabel : 'Transferências'
+    activeTab === 'local' ? leftTabLabel : activeTab === 'remote' ? rightTabLabel : t('app.tabs.transfers')
 
   const leftRemoteState: HostConnectionState | null =
     leftPane.endpoint?.kind === 'remote'
@@ -1430,27 +1610,27 @@ function App() {
               class={`status-dot ${dotClassForState(overallStatus)}`}
               title={
                 overallStatus === 'connected'
-                  ? `${connectedHostCount} sessão(ões) SFTP conectada(s)`
+                  ? t('app.header.status.connected', { count: connectedHostCount })
                   : overallStatus === 'connecting'
-                    ? 'Conectando / reconectando sessão SFTP...'
-                    : 'Nenhuma sessão SFTP conectada'
+                    ? t('app.header.status.connecting')
+                    : t('app.header.status.none')
               }
             />
             <span class="header-title">{viewportWidth < 290 ? 'SFTP' : 'SFTP Bridge'}</span>
             {viewportWidth >= 430 && (
               <button
                 class={`header-conn-pill ${connectionsOpen ? 'active' : ''}`}
-                title="Abrir / fechar Gerenciador de Conexões e Hosts SFTP"
+                title={t('app.header.connectionsPill')}
                 onClick={() => {
                   setHubOpen(false)
                   setConnectionsOpen((v) => !v)
                 }}
               >
                 {overallStatus === 'connecting'
-                  ? 'Conectando...'
+                  ? t('app.header.connecting')
                   : connectedHostCount > 0
-                    ? `${connectedHostCount} online`
-                    : 'Offline'}
+                    ? t('app.header.onlineCount', { count: connectedHostCount })
+                    : t('app.header.offline')}
               </button>
             )}
           </div>
@@ -1462,8 +1642,8 @@ function App() {
                   class={`icon-btn ${syncBrowsing ? 'icon-btn-accent' : ''}`}
                   title={
                     syncBrowsing
-                      ? `Navegação Sincronizada ATIVA (${leftTitle} ⇄ ${rightTitle})`
-                      : `Ativar Navegação Sincronizada (${leftTitle} ⇄ ${rightTitle})`
+                      ? t('app.header.syncOn', { left: leftTitle, right: rightTitle })
+                      : t('app.header.syncOff', { left: leftTitle, right: rightTitle })
                   }
                   onClick={toggleSyncBrowsing}
                 >
@@ -1471,7 +1651,7 @@ function App() {
                 </button>
                 <button
                   class={`icon-btn ${drawerOpen ? 'active' : ''}`}
-                  title="Abrir / fechar fila de transferências"
+                  title={t('app.header.transferQueue')}
                   onClick={() => {
                     setConnectionsOpen(false)
                     setDrawerOpen((v) => !v)
@@ -1490,7 +1670,7 @@ function App() {
             )}
             <button
               class="icon-btn"
-              title="Ir para o diretório do Workspace ativo na Orca"
+              title={t('app.header.goToWorkspace')}
               onClick={() => {
                 setConnectionsOpen(false)
                 void handleSyncWorkspace()
@@ -1500,7 +1680,7 @@ function App() {
             </button>
             <button
               class={`icon-btn ${connectionsOpen ? 'icon-btn-accent' : ''}`}
-              title="Conexões e Hosts SFTP (abrir / fechar)"
+              title={t('app.header.connections')}
               onClick={() => {
                 setHubOpen(false)
                 setConnectionsOpen((v) => !v)
@@ -1510,7 +1690,7 @@ function App() {
             </button>
             <button
               class={`icon-btn ${hubOpen ? 'icon-btn-accent' : ''}`}
-              title="Central SFTP (abrir / fechar)"
+              title={t('app.header.quickHub')}
               onClick={() => setHubOpen((v) => !v)}
             >
               <Icon name="zap" size={14} />
@@ -1520,10 +1700,10 @@ function App() {
               disabled={!canSplit && layout === 'tabs'}
               title={
                 !canSplit
-                  ? 'Amplie a barra lateral (>= 520px) para ativar o modo Dividido'
+                  ? t('app.header.layoutTooNarrow')
                   : effectiveLayout === 'tabs'
-                    ? 'Alternar para modo Dividido (lado a lado)'
-                    : 'Alternar para modo Abas (compacto)'
+                    ? t('app.header.layoutToSplit')
+                    : t('app.header.layoutToTabs')
               }
               onClick={() => {
                 setConnectionsOpen(false)
@@ -1612,7 +1792,7 @@ function App() {
                     }}
                   >
                     <span class="compact-tab-trigger-left">
-                      <Icon name="arrows-up-down" size={13} /> Transferências
+                      <Icon name="arrows-up-down" size={13} /> {t('app.tabs.transfers')}
                     </span>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                       {renderTransferBadge()}
@@ -1649,9 +1829,9 @@ function App() {
                 aria-selected={activeTab === 'transfers'}
                 class={`seg-tab ${activeTab === 'transfers' ? 'active' : ''}`}
                 onClick={() => selectTab('transfers')}
-                title="Fila de Transferências"
+                title={t('app.tabs.transferQueue')}
               >
-                <span>{useShortTabLabel ? 'Transf.' : 'Transferências'}</span>
+                <span>{useShortTabLabel ? t('app.tabs.transfersShort') : t('app.tabs.transfers')}</span>
                 {renderTransferBadge()}
               </button>
             </div>
@@ -1685,7 +1865,7 @@ function App() {
                 e.preventDefault()
                 setDraggingSplit(true)
               }}
-              title="Arraste para redimensionar"
+              title={t('app.split.dragToResize')}
             />
             <div class="split-pane" style={{ width: `${100 - splitRatio}%` }}>
               {rightPaneEl}
@@ -1699,14 +1879,14 @@ function App() {
           >
             <div class="transfer-drawer-header" onClick={() => setDrawerOpen((v) => !v)}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, minWidth: 0 }}>
-                <span>Transferências</span>
+                <span>{t('app.tabs.transfers')}</span>
                 {renderTransferBadge()}
                 {runningSummary && <span class="transfer-drawer-summary">{runningSummary.label}</span>}
                 {!runningSummary && transfers.pausedCount > 0 && (
-                  <span class="transfer-drawer-summary">{transfers.pausedCount} pausada(s)</span>
+                  <span class="transfer-drawer-summary">{t('app.drawer.paused', { count: transfers.pausedCount })}</span>
                 )}
                 {!runningSummary && !transfers.pausedCount && transfers.completedCount > 0 && (
-                  <span class="transfer-drawer-summary">{transfers.completedCount} concluída(s)</span>
+                  <span class="transfer-drawer-summary">{t('app.drawer.completed', { count: transfers.completedCount })}</span>
                 )}
               </div>
               <Icon name={drawerOpen ? 'chevron-down' : 'chevron-up'} size={14} />
@@ -1750,21 +1930,16 @@ function App() {
           file={editorState.file}
           onSave={async (nextContent) => {
             const { file, paneId } = editorState
-            const res = await requestWorker('editor.write', {
+            // Leave editorState.file as loaded: a new payload would make the editor reload its text
+            // and drop what the user typed while this save ran.
+            await requestWorker('editor.write', {
               side: file.side,
               path: file.path,
               content: nextContent,
-              hostId: file.hostId
+              hostId: file.hostId,
+              lineEnding: file.lineEnding
             })
-            setEditorState((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    file: { ...prev.file, content: nextContent, mtimeMs: res.mtimeMs, size: res.size }
-                  }
-                : null
-            )
-            notify(`Salvo: ${file.name}`)
+            notify(t('app.editor.saved', { name: file.name }))
             void refreshPane(paneId)
           }}
           onReload={async () => {
@@ -1776,7 +1951,7 @@ function App() {
               forceText: true
             })
             setEditorState({ paneId, file: fresh })
-            notify('Arquivo recarregado')
+            notify(t('app.editor.reloaded'))
           }}
           onClose={() => setEditorState(null)}
         />
@@ -1787,8 +1962,10 @@ function App() {
           image={previewState.image}
           canTransfer={previewState.paneId === 'left' ? canTransferLeftToRight : canTransferRightToLeft}
           onTransfer={() => {
-            const { image, paneId } = previewState
-            void enqueueTransfer(paneId, [
+            const { image, paneId, from } = previewState
+            void enqueueTransfer(
+              paneId,
+              [
               {
                 name: image.name,
                 path: image.path,
@@ -1804,7 +1981,10 @@ function App() {
                 isEditableText: false,
                 isImage: true
               }
-            ])
+              ],
+              'normal',
+              from
+            )
           }}
           onClose={() => setPreviewState(null)}
         />
@@ -1856,20 +2036,19 @@ function App() {
 
       {modal?.kind === 'mkdir' && (
         <PromptModal
-          title={`Nova pasta (${getEndpointTitle(getPane(modal.paneId).endpoint)})`}
-          label="Nome da pasta"
-          placeholder="minha-pasta"
-          confirmLabel="Criar pasta"
+          title={t('app.mkdir.title', { endpoint: getEndpointTitle(modal.endpoint) })}
+          label={t('app.mkdir.label')}
+          placeholder={t('app.mkdir.placeholder')}
+          confirmLabel={t('app.mkdir.confirm')}
           onConfirm={async (name) => {
-            const pane = getPane(modal.paneId)
-            if (!pane.endpoint) return
+            const endpoint = requireTarget(modal.paneId, modal.endpoint)
             await requestWorker('fs.mkdir', {
-              side: pane.endpoint.kind,
-              parentPath: pane.path,
+              side: endpoint.kind,
+              parentPath: modal.path,
               name,
-              hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+              hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
             })
-            notify(`Pasta "${name}" criada`)
+            notify(t('app.mkdir.done', { name }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -1878,27 +2057,26 @@ function App() {
 
       {modal?.kind === 'newFile' && (
         <PromptModal
-          title={`Novo arquivo (${getEndpointTitle(getPane(modal.paneId).endpoint)})`}
-          label="Nome do arquivo"
-          placeholder="notas.md"
-          confirmLabel="Criar e abrir"
+          title={t('app.newFile.title', { endpoint: getEndpointTitle(modal.endpoint) })}
+          label={t('app.newFile.label')}
+          placeholder={t('app.newFile.placeholder')}
+          confirmLabel={t('app.newFile.confirm')}
           onConfirm={async (name) => {
-            const pane = getPane(modal.paneId)
-            if (!pane.endpoint) return
-            const hostId = pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+            const endpoint = requireTarget(modal.paneId, modal.endpoint)
+            const hostId = endpoint.kind === 'remote' ? endpoint.hostId : undefined
             const res = await requestWorker('fs.createFile', {
-              side: pane.endpoint.kind,
-              parentPath: pane.path,
+              side: endpoint.kind,
+              parentPath: modal.path,
               name,
               content: '',
               hostId
             })
-            notify(`Arquivo "${name}" criado`)
+            notify(t('app.newFile.done', { name }))
             await refreshPane(modal.paneId)
             setEditorState({
               paneId: modal.paneId,
               file: {
-                side: pane.endpoint.kind,
+                side: endpoint.kind,
                 hostId,
                 path: res.createdPath,
                 name,
@@ -1915,20 +2093,19 @@ function App() {
 
       {modal?.kind === 'rename' && (
         <PromptModal
-          title="Renomear"
-          label="Novo nome"
+          title={t('app.rename.action')}
+          label={t('app.rename.label')}
           initialValue={modal.entry.name}
-          confirmLabel="Renomear"
+          confirmLabel={t('app.rename.action')}
           onConfirm={async (newName) => {
-            const pane = getPane(modal.paneId)
-            if (!pane.endpoint) return
+            const endpoint = requireTarget(modal.paneId, modal.endpoint)
             await requestWorker('fs.rename', {
-              side: pane.endpoint.kind,
+              side: endpoint.kind,
               oldPath: modal.entry.path,
               newName,
-              hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+              hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
             })
-            notify(`Renomeado para "${newName}"`)
+            notify(t('app.rename.done', { name: newName }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -1937,21 +2114,23 @@ function App() {
 
       {modal?.kind === 'chmod' && (
         <PromptModal
-          title={`Permissões (chmod) — ${modal.entry.name}`}
-          description={`Atual: ${modal.entry.permissions} (${formatModeOctal(modal.entry.mode)})`}
-          label="Modo octal (ex.: 644, 755, 600)"
+          title={t('app.chmod.title', { name: modal.entry.name })}
+          description={t('app.chmod.current', {
+            permissions: modal.entry.permissions,
+            octal: formatModeOctal(modal.entry.mode)
+          })}
+          label={t('app.chmod.label')}
           initialValue={formatModeOctal(modal.entry.mode)}
-          confirmLabel="Aplicar"
+          confirmLabel={t('app.chmod.confirm')}
           onConfirm={async (mode) => {
-            const pane = getPane(modal.paneId)
-            if (!pane.endpoint) return
+            const endpoint = requireTarget(modal.paneId, modal.endpoint)
             await requestWorker('fs.chmod', {
-              side: pane.endpoint.kind,
+              side: endpoint.kind,
               path: modal.entry.path,
               mode,
-              hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+              hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
             })
-            notify(`Permissões alteradas para ${mode}`)
+            notify(t('app.chmod.done', { mode }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -1964,17 +2143,16 @@ function App() {
           entries={modal.entries}
           defaultFormat={modal.defaultFormat || settings.defaultArchiveFormat}
           onConfirm={async (archiveName, format) => {
-            const pane = getPane(modal.paneId)
-            if (!pane.endpoint) return
+            const endpoint = requireTarget(modal.paneId, modal.endpoint)
             const res = await requestWorker('fs.compress', {
-              side: pane.endpoint.kind,
-              cwd: pane.path,
+              side: endpoint.kind,
+              cwd: modal.path,
               names: modal.entries.map((e) => e.name),
               archiveName,
               format,
-              hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+              hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
             })
-            notify(`Compactado: ${posixBasename(res.archivePath)}`)
+            notify(t('app.compress.done', { name: posixBasename(res.archivePath) }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -1986,14 +2164,13 @@ function App() {
           side={modal.side}
           entries={modal.entries}
           onConfirm={async () => {
-            const pane = getPane(modal.paneId)
-            if (!pane.endpoint) return
+            const endpoint = requireTarget(modal.paneId, modal.endpoint)
             const res = await requestWorker('fs.delete', {
-              side: pane.endpoint.kind,
+              side: endpoint.kind,
               paths: modal.entries.map((e) => e.path),
-              hostId: pane.endpoint.kind === 'remote' ? pane.endpoint.hostId : undefined
+              hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
             })
-            notify(`${res.deletedCount} item(ns) excluído(s)`)
+            notify(t('app.delete.done', { count: res.deletedCount }))
             await refreshPane(modal.paneId)
           }}
           onClose={() => setModal(null)}
@@ -2005,43 +2182,12 @@ function App() {
           direction={modal.direction}
           sourceLabel={modal.sourceLabel}
           targetLabel={modal.targetLabel}
-          totalCount={modal.entries.length}
+          totalCount={modal.totalCount}
           conflicts={modal.conflicts}
-          onRequestDiff={(conflict) => {
-            const srcEp = getPane(modal.fromPane).endpoint
-            const dstEp = getPane(otherPaneId(modal.fromPane)).endpoint
-            const sourceHostId = srcEp?.kind === 'remote' ? srcEp.hostId : undefined
-            const targetHostId = dstEp?.kind === 'remote' ? dstEp.hostId : undefined
-            return requestWorker('transfers.diffConflict', {
-              hostId: targetHostId || sourceHostId || connection.hostId || undefined,
-              direction: modal.direction,
-              sourceSide: srcEp?.kind,
-              sourceHostId,
-              targetSide: dstEp?.kind,
-              targetHostId,
-              sourcePath: conflict.sourcePath,
-              targetPath: conflict.targetPath
-            })
-          }}
-          onOverwrite={async (backupBeforeOverwrite) => {
-            await dispatchEnqueue(
-              modal.fromPane,
-              modal.entries,
-              modal.priority,
-              undefined,
-              backupBeforeOverwrite
-            )
-          }}
-          onRename={async (customNames) => {
-            await dispatchEnqueue(modal.fromPane, modal.entries, modal.priority, customNames, false)
-          }}
-          onSkip={async () => {
-            const conflictSet = new Set(modal.conflicts.map((c) => c.sourcePath))
-            const nonConflicting = modal.entries.filter((e) => !conflictSet.has(e.path))
-            if (nonConflicting.length > 0) {
-              await dispatchEnqueue(modal.fromPane, nonConflicting, modal.priority)
-            }
-          }}
+          onRequestDiff={modal.diff}
+          onOverwrite={modal.overwrite}
+          onRename={modal.rename}
+          onSkip={modal.skip}
           onClose={() => setModal(null)}
         />
       )}
@@ -2050,6 +2196,10 @@ function App() {
     </div>
   )
 }
+
+// Orca's UI language, not the OS one (`navigator.language`). Older Orca builds without it fall back to English.
+setLocale(typeof orca.locale === 'string' ? orca.locale : null)
+document.documentElement.lang = getLocale()
 
 const mountEl = document.getElementById('root')
 if (mountEl) {

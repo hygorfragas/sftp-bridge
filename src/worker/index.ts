@@ -2,8 +2,10 @@ import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import '../protocol.ts'
+import { setLocale, t } from '../shared/i18n/index.ts'
 import { computeLineDiff } from '../shared/diff.ts'
 import {
+  applyLineEnding,
   getImageMimeType,
   looksBinary,
   posixBasename,
@@ -44,6 +46,7 @@ import {
   startLocalTail,
   writeLocalText
 } from './local-fs.ts'
+import { backupRemoteBeforeOverwrite } from './no-overwrite.ts'
 import { type RemoteTransport, SFTP_OPEN_FLAGS, SshSftpTransport } from './ssh-sftp-client.ts'
 import { TransferManager } from './transfer-manager.ts'
 import type { TailHandle } from './transport-types.ts'
@@ -51,6 +54,7 @@ import type { TailHandle } from './transport-types.ts'
 const STORAGE_HOSTS_KEY = 'sftp.savedHosts.v1'
 const STORAGE_BOOKMARKS_KEY = 'sftp.bookmarks.v1'
 const STORAGE_SESSION_KEY = 'sftp.session.v1'
+const STORAGE_LOCALE_KEY = 'sftp.locale.v1'
 const SECRET_PREFIX = 'host-secret:'
 
 const DEFAULT_SESSION: PersistedSessionState = {
@@ -77,6 +81,13 @@ const activeTails = new Map<string, { stop: () => void }>()
 
 export default function activate(orca: OrcaWorkerApi): void {
   const transports = new Map<string, RemoteTransport>()
+  let localeFromPanel = false
+  void orca.storage
+    .get(STORAGE_LOCALE_KEY)
+    .then((stored) => {
+      if (!localeFromPanel && typeof stored === 'string') setLocale(stored)
+    })
+    .catch(() => undefined)
   activeTransportsRef = transports
   const hostStates = new Map<string, HostSftpState>()
   const manuallyDisconnected = new Set<string>()
@@ -351,7 +362,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function getHostProfile(hostId: string): Promise<HostProfile> {
     if (!cachedHosts.length) await refreshHosts()
     const found = cachedHosts.find((h) => h.id === hostId)
-    if (!found) throw new Error(`Host não encontrado: ${hostId}`)
+    if (!found) throw new Error(t('worker.error.hostNotFound', { hostId }))
     return found
   }
 
@@ -384,38 +395,55 @@ export default function activate(orca: OrcaWorkerApi): void {
       const pct = totalBytes > 0 ? Math.round((doneBytes / totalBytes) * 100) : 0
       text = `SFTP · ${activeTotal} (${pct}%)`
       tone = 'accent'
-      tooltip = `Transferências ativas: ${snapshot.activeCount} rodando, ${snapshot.queuedCount} na fila`
+      tooltip = t('worker.status.activeTooltip', {
+        running: snapshot.activeCount,
+        queued: snapshot.queuedCount
+      })
     } else if (snapshot.errorCount > 0) {
-      text = `SFTP · ${snapshot.errorCount} erro(s)`
+      text = t('worker.status.errors', { count: snapshot.errorCount })
       tone = 'danger'
-      tooltip = 'Existem transferências com erro no SFTP Bridge'
+      tooltip = t('worker.status.errorsTooltip')
     } else if (snapshot.pausedCount > 0) {
-      text = `SFTP · ${snapshot.pausedCount} pausada(s)`
+      text = t('worker.status.paused', { count: snapshot.pausedCount })
       tone = 'warning'
-      tooltip = 'Transferências pausadas no SFTP Bridge'
+      tooltip = t('worker.status.pausedTooltip')
     } else if (leftRemote && rightRemote && leftRemote.hostId !== rightRemote.hostId) {
       text = `SFTP · ${leftRemote.hostName} ⇄ ${rightRemote.hostName}`
       tone = 'success'
-      tooltip = `Remoto ⇄ Remoto ativo: ${leftRemote.hostName} e ${rightRemote.hostName}`
+      tooltip = t('worker.status.remoteToRemoteTooltip', {
+        left: leftRemote.hostName,
+        right: rightRemote.hostName
+      })
     } else if (rightRemote || leftRemote) {
       const active = (rightRemote || leftRemote)!
       text = `SFTP · ${active.hostName}`
       tone = 'success'
-      tooltip = `Conectado em ${active.hostName} (${connectedHosts.length} host(s) online)`
+      tooltip = t('worker.status.connectedTooltip', {
+        host: active.hostName,
+        online: t('worker.status.hostsOnline', { count: connectedHosts.length })
+      })
     } else if (connectingHosts.length > 0) {
-      text = `SFTP · conectando...`
+      text = t('worker.status.connecting')
       tone = 'warning'
-      tooltip = `Conectando a ${connectingHosts.map((h) => h.hostName).join(', ')}`
+      tooltip = t('worker.status.connectingTooltip', {
+        hosts: connectingHosts.map((h) => h.hostName).join(', ')
+      })
     } else if (connectedHosts.length > 0) {
-      text = `SFTP · ${connectedHosts.length} online`
+      text = t('worker.status.online', { count: connectedHosts.length })
       tone = 'success'
-      tooltip = `${connectedHosts.length} host(s) pronto(s): ${connectedHosts.map((h) => h.hostName).join(', ')}`
+      tooltip = t('worker.status.hostsReady', {
+        count: connectedHosts.length,
+        hosts: connectedHosts.map((h) => h.hostName).join(', ')
+      })
     }
 
     void orca.host
       .call('statusBar.update', { id: 'sftp-status', text, tone, tooltip, visible: true })
       .catch(() => undefined)
   }
+
+  /** Connects in flight per host; concurrent callers share one instead of each opening a session. */
+  const pendingConnects = new Map<string, Promise<RemoteTransport>>()
 
   async function getOrConnectTransport(hostId: string, forceReconnect = false): Promise<RemoteTransport> {
     if (forceReconnect) {
@@ -429,27 +457,41 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (existing && existing.isAlive) return existing
     }
 
-    const profile = await getHostProfile(hostId)
-    if (profile.needsSshBinding) {
-      const err = new Error(
-        `O Servidor Orca Remoto "${profile.name}" precisa vincular usuário/SSH uma vez antes de abrir SFTP.`
-      ) as Error & { code?: string }
-      err.code = 'invalid_params'
-      throw err
+    // A connect that is already running yields a fresh session, which also satisfies a reconnect.
+    const inFlight = pendingConnects.get(hostId)
+    if (inFlight) return inFlight
+
+    const attempt = (async () => {
+      const profile = await getHostProfile(hostId)
+      if (profile.needsSshBinding) {
+        const err = new Error(t('worker.error.needsSshBinding', { name: profile.name })) as Error & {
+          code?: string
+        }
+        err.code = 'invalid_params'
+        throw err
+      }
+
+      const secret = profile.hasSecret
+        ? await orca.secrets.get(`${SECRET_PREFIX}${profile.id}`).catch(() => null)
+        : null
+
+      const transport = await SshSftpTransport.connect(profile, secret)
+      const previous = transports.get(hostId)
+      if (previous && previous !== transport) previous.destroy()
+      transports.set(hostId, transport)
+      return transport
+    })()
+    pendingConnects.set(hostId, attempt)
+    try {
+      return await attempt
+    } finally {
+      if (pendingConnects.get(hostId) === attempt) pendingConnects.delete(hostId)
     }
-
-    const secret = profile.hasSecret
-      ? await orca.secrets.get(`${SECRET_PREFIX}${profile.id}`).catch(() => null)
-      : null
-
-    const transport = await SshSftpTransport.connect(profile, secret)
-    transports.set(hostId, transport)
-    return transport
   }
 
   async function resolveActiveTransport(hostId?: string): Promise<RemoteTransport> {
     const id = hostId || connectionStatus.hostId
-    if (!id) throw new Error('Nenhum host remoto conectado. Selecione um host para abrir a ponte SFTP.')
+    if (!id) throw new Error(t('worker.error.noRemoteHost'))
     const transport = transports.get(id)
     if (transport && transport.isAlive) return transport
 
@@ -485,7 +527,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (state && state.state === 'connected') {
       setHostState({ hostId: id, hostName: state.hostName, state: 'disconnected' })
     }
-    throw new Error('Sessão SFTP desconectada. Clique em reconectar para continuar.')
+    throw new Error(t('worker.error.sessionDisconnected'))
   }
 
   async function computeWorkspaceHint(): Promise<WorkspaceHint> {
@@ -536,11 +578,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       },
       onQueueSettled: ({ completed, failed }) => {
         if (!currentSettings.notifyOnQueueComplete) return
-        const title = failed > 0 ? 'SFTP Bridge — Transferências com erro' : 'SFTP Bridge — Concluído'
+        const title = failed > 0 ? t('worker.notify.failedTitle') : t('worker.notify.doneTitle')
         const body =
           failed > 0
-            ? `${completed} concluída(s), ${failed} com erro.`
-            : `${completed} transferência(s) finalizada(s) com sucesso.`
+            ? t('worker.notify.failedBody', {
+                completed: t('worker.notify.completed', { count: completed }),
+                failed: t('worker.notify.failed', { count: failed })
+              })
+            : t('worker.notify.doneBody', { count: completed })
         void orca.host.call('notifications.show', { title, body }).catch(() => undefined)
       }
     },
@@ -562,7 +607,13 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // === Panel RPC Handlers ===
 
-  handle('app.bootstrap', async () => {
+  handle('app.bootstrap', async (input) => {
+    if (input?.locale) {
+      localeFromPanel = true
+      const locale = setLocale(input.locale)
+      // Remembered so notifications and commands use Orca's language before a panel opens again.
+      void orca.storage.set(STORAGE_LOCALE_KEY, locale).catch(() => undefined)
+    }
     const [settings, hosts, bookmarks, workspaceHint, session] = await Promise.all([
       loadSettings(),
       refreshHosts(),
@@ -844,7 +895,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   handle('fs.uploadChunkInit', async ({ hostId, targetDir, name, backupBeforeOverwrite }) => {
     const cleanName = name.trim()
     if (!cleanName || cleanName.includes('/') || cleanName === '.' || cleanName === '..') {
-      throw new Error('Nome de arquivo inválido para upload.')
+      throw new Error(t('worker.error.invalidUploadName'))
     }
     const transport = await resolveActiveTransport(hostId)
     const targetPath = posixJoin(targetDir, cleanName)
@@ -863,7 +914,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   handle('fs.uploadChunkWrite', async ({ uploadId, offset, dataBase64 }) => {
     const up = activeChunkUploads.get(uploadId)
-    if (!up) throw new Error('Sessão de upload expirada ou inválida.')
+    if (!up) throw new Error(t('worker.error.uploadSessionInvalid'))
     const buf = Buffer.from(dataBase64, 'base64')
     await up.transport.writeChunk(up.handle, buf, 0, buf.length, offset)
     return { bytesWritten: buf.length }
@@ -871,7 +922,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   handle('fs.uploadChunkFinish', async ({ uploadId, cancel }) => {
     const up = activeChunkUploads.get(uploadId)
-    if (!up) throw new Error('Sessão de upload não encontrada.')
+    if (!up) throw new Error(t('worker.error.uploadSessionNotFound'))
     activeChunkUploads.delete(uploadId)
     await up.transport.closeHandle(up.handle).catch(() => undefined)
     if (cancel) {
@@ -879,21 +930,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { targetPath: up.targetPath, ok: true as const }
     }
     if (up.backupBeforeOverwrite) {
-      try {
-        await up.transport.stat(up.targetPath)
-        const bak = `${up.targetPath}.bak`
-        try {
-          await up.transport.stat(bak)
-          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-          await up.transport.renameExact(up.targetPath, `${up.targetPath}.${stamp}.bak`)
-        } catch {
-          await up.transport.renameExact(up.targetPath, bak)
-        }
-      } catch {
-        // target didn't exist yet
-      }
+      // A failed backup aborts here, so the target is never replaced without its backup
+      await backupRemoteBeforeOverwrite(up.transport, up.targetPath)
     }
-    await up.transport.renameExact(up.tempPath, up.targetPath)
+    await up.transport.renameOverwrite(up.tempPath, up.targetPath)
     return { targetPath: up.targetPath, ok: true as const }
   })
 
@@ -905,7 +945,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const transport = await resolveActiveTransport(hostId)
     const name = posixBasename(path)
     const mimeType = getImageMimeType(name)
-    if (!mimeType) throw new Error(`Formato de imagem não suportado: ${name}`)
+    if (!mimeType) throw new Error(t('worker.error.unsupportedImage', { name }))
     const buf = await transport.readBytes(path, maxBytes)
     return {
       side: 'remote' as const,
@@ -1011,7 +1051,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return transport.readText(path, maxBytes, forceText)
   })
 
-  handle('editor.write', async ({ side, path, content, hostId }) => {
+  handle('editor.write', async ({ side, path, content: editorContent, hostId, lineEnding }) => {
+    const content = lineEnding ? applyLineEnding(editorContent, lineEnding) : editorContent
     if (side === 'local') {
       return writeLocalText(path, content)
     }
@@ -1129,7 +1170,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             : dstTransport!.readBytes(targetPath, MAX_DIFF_BYTES)
         ])
       } catch (err) {
-        throw new Error(err instanceof Error ? err.message : 'Falha ao ler arquivos para comparação.')
+        throw new Error(err instanceof Error ? err.message : t('worker.error.diffReadFailed'))
       }
 
       if (looksBinary(sourceBuf) || looksBinary(targetBuf)) {
@@ -1160,17 +1201,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         targetSide === 'remote' ? targetHostId || hostId || connectionStatus.hostId || undefined : undefined
 
       if (sourceSide === 'remote' && !resolvedSrcHostId) {
-        throw new Error('Conecte-se ao host de origem antes de iniciar transferências.')
+        throw new Error(t('worker.error.connectSourceHost'))
       }
       if (targetSide === 'remote' && !resolvedDstHostId) {
-        throw new Error('Conecte-se ao host de destino antes de iniciar transferências.')
+        throw new Error(t('worker.error.connectTargetHost'))
       }
 
       const srcProfile = resolvedSrcHostId ? await getHostProfile(resolvedSrcHostId) : null
       const dstProfile = resolvedDstHostId ? await getHostProfile(resolvedDstHostId) : null
       const primaryProfile = dstProfile || srcProfile
       if (!primaryProfile) {
-        throw new Error('Selecione ao menos um host remoto para transferir.')
+        throw new Error(t('worker.error.selectRemoteHost'))
       }
 
       const snapshot = transferManager.enqueue({
@@ -1254,24 +1295,32 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('sftp.status', () => {
     post('quickHub.toggle', {})
     const snap = transferManager.getSnapshot()
-    const host = connectionStatus.connected ? `Conectado em ${connectionStatus.hostName}` : 'Desconectado'
-    return `${host} · ${snap.activeCount} ativa(s), ${snap.queuedCount} na fila, ${snap.pausedCount} pausada(s), ${snap.completedCount} concluída(s).`
+    const connection = connectionStatus.connected
+      ? t('worker.command.connectedTo', { host: connectionStatus.hostName ?? '' })
+      : t('worker.command.disconnected')
+    return t('worker.command.status', {
+      connection,
+      active: t('worker.command.active', { count: snap.activeCount }),
+      queued: t('worker.command.queued', { count: snap.queuedCount }),
+      paused: t('worker.command.paused', { count: snap.pausedCount }),
+      completed: t('worker.command.completed', { count: snap.completedCount })
+    })
   })
 
   orca.commands.register('sftp.pauseAll', () => {
     transferManager.pauseAll()
-    return 'Todas as transferências SFTP foram pausadas.'
+    return t('worker.command.pausedAll')
   })
 
   orca.commands.register('sftp.resumeAll', () => {
     transferManager.resumeAll()
-    return 'Transferências SFTP pausadas foram retomadas.'
+    return t('worker.command.resumedAll')
   })
 
   orca.commands.register('sftp.refreshHosts', async () => {
     const hosts = await refreshHosts()
     post('hosts.updated', { hosts })
-    return `${hosts.length} host(s) descoberto(s) na Orca e ~/.ssh/config.`
+    return t('worker.command.hostsFound', { count: hosts.length })
   })
 
   // Background auto-sync with Orca's live hosts (picks up new, connected, reconnecting or disconnected hosts automatically)
