@@ -2,6 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { formatBytes, isMarkdownFile } from '../../shared/file-utils.ts'
 import { t } from '../../shared/i18n/index.ts'
 import type { EditorFilePayload } from '../../shared/types.ts'
+import {
+  editEditorBuffer,
+  isEditorBufferDirty,
+  loadEditorBuffer,
+  markEditorBufferSaved,
+  syncEditorBuffer
+} from '../editor-buffer.ts'
 import { Icon } from './Icons.tsx'
 import { MarkdownPreview } from './MarkdownPreview.tsx'
 
@@ -16,8 +23,7 @@ export function QuickEditor({
   onReload: () => Promise<void>
   onClose: () => void
 }) {
-  const [content, setContent] = useState(file.content)
-  const [savedContent, setSavedContent] = useState(file.content)
+  const [buffer, setBuffer] = useState(() => loadEditorBuffer(file))
   const [saving, setSaving] = useState(false)
   const [wrap, setWrap] = useState(false)
   const [mdMode, setMdMode] = useState<'edit' | 'preview'>('edit')
@@ -30,22 +36,28 @@ export function QuickEditor({
   const gutterRef = useRef<HTMLDivElement>(null)
   const isMd = useMemo(() => isMarkdownFile(file.name), [file.name])
 
+  // Each open or reload hands over a new payload object; only that replaces the text. A finished
+  // save must not: the user may have typed on while it ran.
   useEffect(() => {
-    setContent(file.content)
-    setSavedContent(file.content)
+    setBuffer((b) => syncEditorBuffer(b, file))
     setSaveError(null)
-  }, [file.path, file.mtimeMs])
+  }, [file])
 
-  const dirty = content !== savedContent
+  const content = buffer.content
+  const setContent = (next: string) => setBuffer((b) => editEditorBuffer(b, next))
+  const readOnly = file.readonly === true
+  const dirty = isEditorBufferDirty(buffer)
   const lineCount = useMemo(() => Math.max(1, content.split('\n').length), [content])
 
   const handleSave = async () => {
-    if (saving) return
+    if (saving || readOnly) return
+    const source = buffer.source
+    const snapshot = buffer.content
     setSaving(true)
     setSaveError(null)
     try {
-      await onSave(content)
-      setSavedContent(content)
+      await onSave(snapshot)
+      setBuffer((b) => markEditorBufferSaved(b, source, snapshot))
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -93,9 +105,12 @@ export function QuickEditor({
     if (e.key === 'Tab') {
       e.preventDefault()
       const ta = e.currentTarget as HTMLTextAreaElement
+      if (ta.readOnly) return
+      // Selection offsets index the textarea's own value, so splice that value, not `content`.
+      const value = ta.value
       const start = ta.selectionStart
       const end = ta.selectionEnd
-      const next = `${content.slice(0, start)}  ${content.slice(end)}`
+      const next = `${value.slice(0, start)}  ${value.slice(end)}`
       setContent(next)
       requestAnimationFrame(() => {
         ta.selectionStart = ta.selectionEnd = start + 2
@@ -148,7 +163,7 @@ export function QuickEditor({
           </button>
           <button
             class="btn primary xs"
-            disabled={saving || !dirty}
+            disabled={saving || !dirty || readOnly}
             onClick={() => void handleSave()}
             title={t('panes.editor.saveTitle')}
           >
@@ -222,6 +237,7 @@ export function QuickEditor({
               ref={textareaRef}
               class={`editor-textarea ${wrap ? 'wrap' : ''}`}
               value={content}
+              readOnly={readOnly}
               spellcheck={false}
               onInput={(e) => setContent((e.target as HTMLTextAreaElement).value)}
               onKeyDown={handleTextareaKeyDown}
@@ -238,8 +254,11 @@ export function QuickEditor({
       <div class="editor-footer">
         <span>
           {t('panes.editor.lineCount', { count: lineCount })} · {formatBytes(new Blob([content]).size)} · UTF-8
+          {file.lineEnding && file.lineEnding !== 'lf' ? ` · ${file.lineEnding.toUpperCase()}` : ''}
         </span>
-        <span>{dirty ? t('panes.editor.modified') : t('panes.editor.saved')}</span>
+        <span>
+          {readOnly ? t('panes.editor.readOnlyNotUtf8') : dirty ? t('panes.editor.modified') : t('panes.editor.saved')}
+        </span>
       </div>
     </div>
   )

@@ -301,8 +301,14 @@ export interface EditorFilePayload {
   size: number
   mtimeMs: number
   encoding: 'utf-8'
+  /** The file's line ending, restored on save; `content` itself always uses LF, as the editor's
+   *  textarea does. Absent (a file the panel just created) means LF. */
+  lineEnding?: LineEnding
+  /** Set when the file is not valid UTF-8: the editor shows it but must not save it. */
   readonly?: boolean
 }
+
+export type LineEnding = 'lf' | 'crlf' | 'cr'
 
 export interface WorkspaceHint {
   localPath: string | null

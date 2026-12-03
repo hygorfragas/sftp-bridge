@@ -49,7 +49,8 @@ export interface FilePaneProps {
   onOpenEntry: (entry: FileEntry) => void
   onContextMenu: (e: MouseEvent, entries: FileEntry[]) => void
   onTransferSelected: (entries: FileEntry[]) => void
-  onDropFromOtherPane: (entries: FileEntry[]) => void
+  /** `from`: the endpoint the dragged entries were listed from (null when the drag did not say). */
+  onDropFromOtherPane: (entries: FileEntry[], from: PaneEndpoint | null) => void
   onDropExternalFiles?: (files: FileList) => void
   /** `signal` aborts when the search is superseded (new query, other folder) or the pane goes away. */
   onRecursiveSearch: (
@@ -93,6 +94,14 @@ export function FilePane(props: FilePaneProps) {
       setRecursiveResults([])
     }
   }, [props.path])
+
+  // Search results and the shift-click anchor belong to the endpoint they came from
+  const endpointKey = !props.endpoint ? '' : props.endpoint.kind === 'local' ? 'local' : `remote:${props.endpoint.hostId}`
+  useEffect(() => {
+    setRecursiveResults([])
+    setRecursiveTruncated(false)
+    lastClickedIdx.current = -1
+  }, [endpointKey])
 
   // Close endpoint selector menu on outside click / Escape
   useEffect(() => {
@@ -150,7 +159,7 @@ export function FilePane(props: FilePaneProps) {
       // Stops the superseded search in the worker (and its remote find) instead of letting it run on.
       controller.abort()
     }
-  }, [recursiveMode, search, props.path])
+  }, [recursiveMode, search, props.path, endpointKey])
 
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -255,7 +264,7 @@ export function FilePane(props: FilePaneProps) {
     const dragging = props.selectedPaths.has(entry.path) ? getSelectedEntries() : [entry]
     e.dataTransfer?.setData(
       'application/x-orca-sftp-entries',
-      JSON.stringify({ paneId: props.paneId, side: props.side, entries: dragging })
+      JSON.stringify({ paneId: props.paneId, side: props.side, endpoint: props.endpoint, entries: dragging })
     )
     if (e.dataTransfer) e.dataTransfer.effectAllowed = 'copy'
   }
@@ -289,10 +298,15 @@ export function FilePane(props: FilePaneProps) {
     const raw = e.dataTransfer?.getData('application/x-orca-sftp-entries')
     if (raw) {
       try {
-        const parsed = JSON.parse(raw) as { paneId?: PaneId; side: Side; entries: FileEntry[] }
+        const parsed = JSON.parse(raw) as {
+          paneId?: PaneId
+          side: Side
+          endpoint?: PaneEndpoint | null
+          entries: FileEntry[]
+        }
         const isFromOther = parsed.paneId ? parsed.paneId !== props.paneId : parsed.side !== props.side
         if (isFromOther && Array.isArray(parsed.entries) && parsed.entries.length) {
-          props.onDropFromOtherPane(parsed.entries)
+          props.onDropFromOtherPane(parsed.entries, parsed.endpoint ?? null)
         }
       } catch {
         // ignore
