@@ -52,6 +52,7 @@ export default {
   'worker.hosts.sshConfig': 'Configuración SSH',
   'worker.hosts.sshConfigWithHost': 'Configuración SSH ({host})',
   'worker.hosts.manual': 'Manual ({user}@{host})',
+  'worker.hosts.manualNoUser': 'Manual ({host})',
 
   'worker.side.local': 'Local',
 
@@ -71,6 +72,9 @@ export default {
   'worker.error.invalidFolderName': 'Nombre de carpeta no válido.',
   'worker.error.invalidFileName': 'Nombre de archivo no válido.',
   'worker.error.invalidNewName': 'Nombre nuevo no válido.',
+  'worker.error.alreadyExists': '"{name}" ya existe. Elige otro nombre.',
+  'worker.error.noFreeBackupName': 'No se encontró un nombre libre para la copia de seguridad de "{name}".',
+  'worker.error.unsafeTargetName': 'Rechazado "{name}": este nombre escribiría fuera de la carpeta de destino.',
   'worker.error.deleteRootBlocked': 'Bloqueado por seguridad: no se permite eliminar "/".',
   'worker.error.deletePathBlocked': 'Bloqueado por seguridad para esta ruta: {path}',
   'worker.error.invalidMode': 'Permisos no válidos. Usa formato octal, como 644 o 755.',
@@ -90,8 +94,15 @@ export default {
   'worker.ssh.commandFailed': 'Error al ejecutar el comando remoto.',
   'worker.ssh.passwordMissing': 'No hay contraseña configurada para "{name}". Edita el host y guarda la contraseña.',
   'worker.ssh.closedBeforeReady': 'La conexión SSH se cerró antes de estar lista.',
+  'worker.ssh.connectionClosed': 'Se cerró la conexión con "{name}".',
   'worker.ssh.commandExitCode': 'El comando remoto falló con el código {code}.',
   'worker.ssh.openFailed': 'No se pudo abrir SFTP en "{name}".',
+  'worker.ssh.hostKeyChanged':
+    'La clave del host {host} ha cambiado y ya no coincide con tu archivo known_hosts. Alguien podría estar interceptando la conexión (ataque man-in-the-middle), así que se rechazó la conexión. Confirma la nueva clave con el administrador del servidor y luego actualiza known_hosts.',
+  'worker.ssh.hostKeyRevoked': 'La clave del host {host} está marcada como revocada en tu archivo known_hosts. Se rechazó la conexión.',
+  'worker.ssh.hostKeyVerificationFailed': 'No se pudo verificar la clave del host {host}, así que se rechazó la conexión: {detail}',
+  'worker.ssh.hostKeyUnknownStrict':
+    'La clave del host {host} no está en tu archivo known_hosts y tu configuración de SSH (StrictHostKeyChecking yes) no permite añadir claves nuevas automáticamente. Ejecuta una vez "{command}" en una terminal, comprueba la huella que muestra y confírmala; luego vuelve a conectarte.',
 
   'worker.tail.streamClosed': 'Flujo cerrado ({code})',
   'worker.tail.tailExited': 'tail finalizó ({code})',
