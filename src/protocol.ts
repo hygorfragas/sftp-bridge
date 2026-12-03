@@ -1,13 +1,17 @@
 import type {
   ArchiveFormat,
+  ArchiveJobState,
   BookmarkEntry,
+  CompressCheckResult,
   ConflictDiffResult,
   ConnectionStatus,
   EditorFilePayload,
+  ExtractMode,
   FileEntry,
   HostProfile,
   HostSftpState,
   ImagePreviewPayload,
+  LineEnding,
   PersistedSessionState,
   PluginUserSettings,
   SaveHostInput,
@@ -26,6 +30,8 @@ declare module 'orca' {
   interface PluginRequests {
     // Bootstrap & settings
     'app.bootstrap': {
+      /** `locale`: the panel's resolved UI language, so worker messages, notifications and the status bar follow Orca's language. */
+      input: { locale?: string }
       output: {
         localHome: string
         settings: PluginUserSettings
@@ -134,7 +140,24 @@ declare module 'orca' {
     }
 
     // Archive / Extract (server-side or local)
+    // Archive jobs: compress, extract and the extract check start a job and answer at once with its
+    // id; `archive.wait` reports how it ended. They have no time limit and can be cancelled.
+    /** Starts compressing; the result comes from `archive.wait`. Invalid input is rejected at once. */
     'fs.compress': {
+      input: {
+        side: Side
+        cwd: string
+        names: string[]
+        archiveName: string
+        format: ArchiveFormat
+        /** Replace an existing archive of the same name. Without it, an existing archive is never touched. */
+        replace?: boolean
+        hostId?: string
+      }
+      output: { jobId: string; archivePath: string }
+    }
+    /** Resolves the archive name and reports whether it already exists (no changes on disk). */
+    'fs.compressCheck': {
       input: {
         side: Side
         cwd: string
@@ -143,9 +166,28 @@ declare module 'orca' {
         format: ArchiveFormat
         hostId?: string
       }
-      output: { archivePath: string }
+      output: CompressCheckResult
     }
+    /** Starts extracting; the result comes from `archive.wait`. */
     'fs.extract': {
+      input: {
+        side: Side
+        archivePath: string
+        destinationDir: string
+        createSubfolder?: boolean
+        /** Name of the subfolder (default: the archive name without extension). */
+        subfolderName?: string
+        /** Existing files: 'keep' (default) skips them, 'overwrite' replaces them. */
+        mode?: ExtractMode
+        hostId?: string
+      }
+      output: { jobId: string; extractedTo: string }
+    }
+    /**
+     * Starts listing the archive to find the entries that already exist in the target (no changes
+     * on disk); `archive.wait` answers with `check` when it is done.
+     */
+    'fs.extractCheck': {
       input: {
         side: Side
         archivePath: string
@@ -153,7 +195,21 @@ declare module 'orca' {
         createSubfolder?: boolean
         hostId?: string
       }
-      output: { extractedTo: string }
+      output: { jobId: string }
+    }
+    /**
+     * Waits for an archive job: answers with its final state as soon as it ends, or `running`
+     * after at most 20 s (then wait again). Keep one wait open while the job runs: when the panel
+     * closes, the aborted wait cancels the job.
+     */
+    'archive.wait': {
+      input: { jobId: string }
+      output: ArchiveJobState
+    }
+    /** Stops a running archive job (and every process it started); `archive.wait` then reports it. */
+    'archive.cancel': {
+      input: { jobId: string }
+      output: { found: boolean }
     }
 
     // Quick text editor
@@ -162,7 +218,8 @@ declare module 'orca' {
       output: EditorFilePayload
     }
     'editor.write': {
-      input: { side: Side; path: string; content: string; hostId?: string }
+      /** `lineEnding`: the one `editor.read` reported; `content` (LF) is written back with it. */
+      input: { side: Side; path: string; content: string; hostId?: string; lineEnding?: LineEnding }
       output: { mtimeMs: number; size: number }
     }
 

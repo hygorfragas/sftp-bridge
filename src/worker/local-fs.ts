@@ -1,8 +1,9 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import type { Stats } from 'node:fs'
+import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { promisify } from 'node:util'
 import {
   detectArchiveType,
   formatModeRwx,
@@ -10,20 +11,31 @@ import {
   isEditableTextFile,
   isLogFilename,
   isMarkdownFile,
-  isPreviewableImage,
-  looksBinary
+  isPreviewableImage
 } from '../shared/file-utils.ts'
+import { t } from '../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
+  CompressCheckResult,
   EditorFilePayload,
+  ExtractCheckResult,
+  ExtractMode,
   FileEntry,
   ImagePreviewPayload,
   SearchResultEntry
 } from '../shared/types.ts'
-import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
+import {
+  buildCompressCommand,
+  buildExtractCheckCommand,
+  buildExtractCommand,
+  parseExtractCheckOutput,
+  resolveArchiveName,
+  suggestFreeArchiveName
+} from './archive-commands.ts'
+import { commandTask, type RunningTask, startLocalCommand } from './running-command.ts'
+import { decodeEditorText } from './editor-text.ts'
+import { AlreadyExistsError, moveAsideAsBackup } from './no-overwrite.ts'
 import type { TailHandle } from './transport-types.ts'
-
-const execFileAsync = promisify(execFile)
 
 export function getLocalHome(): string {
   return homedir()
@@ -86,35 +98,88 @@ export async function listLocalDir(targetPath?: string): Promise<{ path: string;
   }
 }
 
+function errorCode(err: unknown): string | undefined {
+  return (err as NodeJS.ErrnoException | null)?.code
+}
+
+/** lstat that returns null when nothing exists under the path (other errors propagate). */
+async function lstatIfExists(path: string) {
+  try {
+    return await lstat(path, { bigint: true })
+  } catch (err) {
+    if (errorCode(err) === 'ENOENT') return null
+    throw err
+  }
+}
+
+export async function localPathExists(path: string): Promise<boolean> {
+  return (await lstatIfExists(path)) !== null
+}
+
 export async function mkdirLocal(parentPath: string, name: string): Promise<string> {
   const clean = name.trim()
   if (!clean || clean.includes('/') || clean.includes('\\') || clean === '.' || clean === '..') {
-    throw new Error('Nome de pasta inválido.')
+    throw new Error(t('worker.error.invalidFolderName'))
   }
   const target = join(resolve(parentPath), clean)
-  await mkdir(target, { recursive: true })
+  try {
+    await mkdir(target)
+  } catch (err) {
+    if (errorCode(err) === 'EEXIST') throw new AlreadyExistsError(target, clean)
+    throw err
+  }
   return target
 }
 
 export async function createFileLocal(parentPath: string, name: string, content = ''): Promise<string> {
   const clean = name.trim()
   if (!clean || clean.includes('/') || clean.includes('\\') || clean === '.' || clean === '..') {
-    throw new Error('Nome de arquivo inválido.')
+    throw new Error(t('worker.error.invalidFileName'))
   }
   const target = join(resolve(parentPath), clean)
-  await writeFile(target, content, 'utf8')
+  try {
+    // 'wx' creates exclusively (O_CREAT | O_EXCL): an existing file is never truncated
+    await writeFile(target, content, { encoding: 'utf8', flag: 'wx' })
+  } catch (err) {
+    if (errorCode(err) === 'EEXIST') throw new AlreadyExistsError(target, clean)
+    throw err
+  }
   return target
+}
+
+/**
+ * Renames without replacing an existing entry (fs.rename would replace it silently). A target that
+ * is the source itself (a case-only rename on a case-insensitive file system, or a hard link) is allowed.
+ */
+export async function renameLocalNoOverwrite(oldPath: string, newPath: string): Promise<void> {
+  const existing = await lstatIfExists(newPath)
+  if (existing) {
+    const source = await lstat(oldPath, { bigint: true })
+    const sameEntry = source.dev === existing.dev && source.ino === existing.ino && source.ino !== 0n
+    if (!sameEntry) throw new AlreadyExistsError(newPath, basename(newPath))
+  }
+  await rename(oldPath, newPath)
 }
 
 export async function renameLocal(oldPath: string, newName: string): Promise<string> {
   const clean = newName.trim()
   if (!clean || clean.includes('/') || clean.includes('\\') || clean === '.' || clean === '..') {
-    throw new Error('Novo nome inválido.')
+    throw new Error(t('worker.error.invalidNewName'))
   }
   const resolvedOld = resolve(oldPath)
   const target = join(dirname(resolvedOld), clean)
-  await rename(resolvedOld, target)
+  if (target === resolvedOld) return target
+  await renameLocalNoOverwrite(resolvedOld, target)
   return target
+}
+
+/** Moves an existing local file aside to a free backup name; returns the backup path or null. */
+export function backupLocalBeforeOverwrite(targetPath: string): Promise<string | null> {
+  return moveAsideAsBackup(
+    { exists: localPathExists, renameNoOverwrite: renameLocalNoOverwrite },
+    targetPath,
+    basename(targetPath)
+  )
 }
 
 export async function deleteLocal(paths: string[]): Promise<number> {
@@ -122,7 +187,7 @@ export async function deleteLocal(paths: string[]): Promise<number> {
   for (const p of paths) {
     const resolved = resolve(p)
     if (resolved === '/' || resolved === homedir()) {
-      throw new Error(`Operação bloqueada por segurança para o caminho: ${resolved}`)
+      throw new Error(t('worker.error.deletePathBlocked', { path: resolved }))
     }
     await rm(resolved, { recursive: true, force: true })
     deleted++
@@ -132,7 +197,7 @@ export async function deleteLocal(paths: string[]): Promise<number> {
 
 export async function chmodLocal(filePath: string, modeStr: string): Promise<void> {
   if (!/^[0-7]{3,4}$/.test(modeStr.trim())) {
-    throw new Error('Permissão inválida. Use formato octal como 644 ou 755.')
+    throw new Error(t('worker.error.invalidMode'))
   }
   await chmod(resolve(filePath), Number.parseInt(modeStr.trim(), 8))
 }
@@ -144,21 +209,21 @@ export async function readLocalText(
 ): Promise<EditorFilePayload> {
   const resolved = resolve(filePath)
   const st = await stat(resolved)
-  if (st.isDirectory()) throw new Error('Não é possível abrir uma pasta no editor.')
+  if (st.isDirectory()) throw new Error(t('worker.error.folderInEditor'))
   if (st.size > maxBytes) {
     throw new Error(
-      `Arquivo muito grande para o editor rápido (${Math.ceil(st.size / 1024)} KB > limite de ${Math.ceil(maxBytes / 1024)} KB).`
+      t('worker.error.fileTooLargeForEditor', {
+        size: Math.ceil(st.size / 1024),
+        limit: Math.ceil(maxBytes / 1024)
+      })
     )
   }
   const buf = await readFile(resolved)
-  if (!forceText && looksBinary(buf)) {
-    throw new Error('Este arquivo parece ser binário. Use "Abrir como texto" se quiser forçar a visualização.')
-  }
   return {
     side: 'local',
     path: resolved,
     name: basename(resolved),
-    content: buf.toString('utf8'),
+    ...decodeEditorText(buf, forceText),
     size: buf.length,
     mtimeMs: st.mtimeMs,
     encoding: 'utf-8'
@@ -168,38 +233,143 @@ export async function readLocalText(
 export async function writeLocalText(filePath: string, content: string): Promise<{ mtimeMs: number; size: number }> {
   const resolved = resolve(filePath)
   const buf = Buffer.from(content, 'utf8')
-  await writeFile(resolved, buf)
+  await replaceLocalFile(resolved, buf)
   const st = await stat(resolved)
   return { mtimeMs: st.mtimeMs, size: st.size }
 }
 
-export async function compressLocal(
+/**
+ * Replaces an existing file's content without ever leaving it truncated: writes a temporary file
+ * in the same folder (same permission bits and, where possible, owner), flushes it, then renames it
+ * over the original. A symlink is followed, so the link stays and its target gets the content.
+ * Falls back to writing in place only where a replacement is impossible without changing the file:
+ * no write access to the folder, or an owner the temporary file cannot take over.
+ */
+async function replaceLocalFile(filePath: string, data: Buffer): Promise<void> {
+  let target = filePath
+  let original: Stats
+  try {
+    target = await realpath(filePath)
+    original = await stat(target)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    await writeFile(filePath, data)
+    return
+  }
+
+  const mode = original.mode & 0o7777
+  const tmp = join(dirname(target), `.${basename(target)}.${randomBytes(6).toString('hex')}.sftp-bridge.tmp`)
+  let fh: Awaited<ReturnType<typeof open>>
+  try {
+    fh = await open(tmp, 'wx', mode)
+  } catch {
+    await writeFile(target, data)
+    return
+  }
+
+  let ownerKept = true
+  try {
+    await fh.writeFile(data)
+    await fh.chmod(mode)
+    const tmpStat = await fh.stat()
+    if (tmpStat.uid !== original.uid || tmpStat.gid !== original.gid) {
+      ownerKept = await fh.chown(original.uid, original.gid).then(
+        () => true,
+        () => false
+      )
+    }
+    await fh.sync()
+  } catch (err) {
+    await fh.close().catch(() => undefined)
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+  try {
+    await fh.close()
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+
+  if (!ownerKept) {
+    await rm(tmp, { force: true })
+    await writeFile(target, data)
+    return
+  }
+  try {
+    await rename(tmp, target)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
+/**
+ * Starts compressing (no time limit; see `startLocalCommand`). Invalid input throws right away;
+ * the archive path is known before the archiver runs.
+ */
+export function startCompressLocal(
+  cwd: string,
+  names: string[],
+  archiveName: string,
+  format: ArchiveFormat,
+  replace = false
+): { archivePath: string; task: RunningTask<void> } {
+  const plan = buildCompressCommand(resolve(cwd), names, archiveName, format, { replace })
+  const command = startLocalCommand(plan.command, { tempPaths: plan.tempPaths })
+  return { archivePath: plan.outputPath, task: commandTask(command, () => undefined) }
+}
+
+/** Reports whether the archive that `compressLocal` would write already exists. */
+export async function checkCompressLocal(
   cwd: string,
   names: string[],
   archiveName: string,
   format: ArchiveFormat
-): Promise<string> {
-  const plan = buildCompressCommand(resolve(cwd), names, archiveName, format)
-  await execFileAsync('/bin/sh', ['-c', plan.command], { timeout: 120_000 })
-  return plan.outputPath
+): Promise<CompressCheckResult> {
+  const dir = resolve(cwd)
+  const { finalName, outputPath } = resolveArchiveName(dir, names, archiveName, format)
+  const exists = await localPathExists(outputPath)
+  const suggestedName = exists
+    ? await suggestFreeArchiveName(finalName, (name) => localPathExists(join(dir, name)))
+    : null
+  return { archivePath: outputPath, archiveName: finalName, exists, suggestedName }
 }
 
-export async function extractLocal(
+/** Starts extracting (no time limit); the target folder is known before the extractor runs. */
+export function startExtractLocal(
+  archivePath: string,
+  destinationDir: string,
+  createSubfolder = false,
+  options: { mode?: ExtractMode; subfolderName?: string } = {}
+): { extractedTo: string; task: RunningTask<void> } {
+  const plan = buildExtractCommand(resolve(archivePath), resolve(destinationDir), createSubfolder, options)
+  const command = startLocalCommand(plan.command, { tempPaths: plan.tempPaths })
+  return { extractedTo: plan.destinationDir, task: commandTask(command, () => undefined) }
+}
+
+/**
+ * Lists the archive and reports which entries already exist in the extraction target. Listing a
+ * large compressed archive reads all of it, so this is a cancellable task without a time limit.
+ */
+export function startCheckExtractLocal(
   archivePath: string,
   destinationDir: string,
   createSubfolder = false
-): Promise<string> {
-  const plan = buildExtractCommand(resolve(archivePath), resolve(destinationDir), createSubfolder)
-  await execFileAsync('/bin/sh', ['-c', plan.command], { timeout: 120_000 })
-  return plan.destinationDir
+): RunningTask<ExtractCheckResult> {
+  const plan = buildExtractCheckCommand(resolve(archivePath), resolve(destinationDir), createSubfolder)
+  const command = startLocalCommand(plan.command, { maxBuffer: 8 * 1024 * 1024 })
+  return commandTask(command, (stdout) => parseExtractCheckOutput(stdout, plan))
 }
 
 export async function readLocalBytes(filePath: string, maxBytes: number): Promise<Buffer> {
   const resolved = resolve(filePath)
   const st = await stat(resolved)
-  if (st.isDirectory()) throw new Error('O caminho selecionado é uma pasta.')
+  if (st.isDirectory()) throw new Error(t('worker.error.pathIsFolder'))
   if (st.size > maxBytes) {
-    throw new Error(`Arquivo muito grande (${Math.ceil(st.size / 1024)} KB > limite de ${Math.ceil(maxBytes / 1024)} KB).`)
+    throw new Error(
+      t('worker.error.fileTooLarge', { size: Math.ceil(st.size / 1024), limit: Math.ceil(maxBytes / 1024) })
+    )
   }
   return readFile(resolved)
 }
@@ -208,7 +378,7 @@ export async function readLocalImage(filePath: string, maxBytes = 650 * 1024): P
   const resolved = resolve(filePath)
   const name = basename(resolved)
   const mimeType = getImageMimeType(name)
-  if (!mimeType) throw new Error(`Formato de imagem não suportado: ${name}`)
+  if (!mimeType) throw new Error(t('worker.error.unsupportedImage', { name }))
   const buf = await readLocalBytes(resolved, maxBytes)
   return {
     side: 'local',
@@ -282,7 +452,7 @@ export function startLocalTail(
   proc.stdout.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
   proc.stderr.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
   proc.on('error', (err) => onClose(err.message))
-  proc.on('close', (code) => onClose(code ? `tail encerrado (${code})` : undefined))
+  proc.on('close', (code) => onClose(code ? t('worker.tail.tailExited', { code }) : undefined))
   return {
     stop: () => {
       if (!proc.killed) proc.kill('SIGTERM')
