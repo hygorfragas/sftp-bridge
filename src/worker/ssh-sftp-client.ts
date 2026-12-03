@@ -29,6 +29,7 @@ import type {
 } from '../shared/types.ts'
 import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
 import { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS, type TailHandle } from './transport-types.ts'
+import { guardSftpRequests } from './sftp-request-guard.ts'
 
 export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
 
@@ -66,23 +67,6 @@ interface SftpLike {
   close(handle: Buffer, cb: (err?: Error) => void): void
   end(): void
 }
-
-/** SftpLike methods that send a request and answer through their last argument, a callback. */
-const SFTP_REQUEST_METHODS = [
-  'realpath',
-  'readdir',
-  'stat',
-  'lstat',
-  'mkdir',
-  'rmdir',
-  'unlink',
-  'rename',
-  'chmod',
-  'open',
-  'read',
-  'write',
-  'close'
-] as const
 
 interface OpenSshTarget {
   target: string
@@ -602,42 +586,11 @@ export class SshSftpTransport implements RemoteTransport {
    * leaving callers such as transfers (and their queue slots) waiting forever.
    */
   private guardRequests(raw: SftpLike): SftpLike {
-    const guarded: Record<string, unknown> = {
-      on: raw.on.bind(raw),
-      once: raw.once.bind(raw),
-      end: raw.end.bind(raw)
-    }
-    for (const name of SFTP_REQUEST_METHODS) {
-      const original = raw[name] as (...args: unknown[]) => void
-      guarded[name] = (...args: unknown[]) => {
-        const callback = args[args.length - 1] as (err?: Error, ...rest: unknown[]) => void
-        if (this.closed) {
-          const err = this.closedError()
-          process.nextTick(() => callback(err))
-          return
-        }
-        let settled = false
-        const reject = (err: Error) => {
-          if (settled) return
-          settled = true
-          this.pendingRequests.delete(reject)
-          callback(err)
-        }
-        this.pendingRequests.add(reject)
-        args[args.length - 1] = (...result: unknown[]) => {
-          if (settled) return
-          settled = true
-          this.pendingRequests.delete(reject)
-          callback(...(result as [Error | undefined, ...unknown[]]))
-        }
-        try {
-          original.apply(raw, args)
-        } catch (err) {
-          reject(err instanceof Error ? err : new Error(String(err)))
-        }
-      }
-    }
-    return guarded as unknown as SftpLike
+    return guardSftpRequests(raw, {
+      isClosed: () => this.closed,
+      closedError: () => this.closedError(),
+      pendingRequests: this.pendingRequests
+    })
   }
 
   private closedError(): Error {
