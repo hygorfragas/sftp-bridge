@@ -1,6 +1,7 @@
 import { mkdir, open as openLocalFile, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { posixDirname, posixJoin } from '../shared/file-utils.ts'
+import { t } from '../shared/i18n/index.ts'
 import type {
   Side,
   TransferDirection,
@@ -160,9 +161,9 @@ export class TransferManager {
     const targetHostId =
       targetSide === 'remote' ? params.targetHostId || params.hostId : undefined
     const sourceHostName =
-      sourceSide === 'remote' ? params.sourceHostName || params.hostName : 'Local'
+      sourceSide === 'remote' ? params.sourceHostName || params.hostName : t('worker.side.local')
     const targetHostName =
-      targetSide === 'remote' ? params.targetHostName || params.hostName : 'Local'
+      targetSide === 'remote' ? params.targetHostName || params.hostName : t('worker.side.local')
 
     for (const input of params.items) {
       const id = `tx-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`
