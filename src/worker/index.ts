@@ -45,6 +45,7 @@ import {
   startLocalTail,
   writeLocalText
 } from './local-fs.ts'
+import { backupRemoteBeforeOverwrite } from './no-overwrite.ts'
 import { type RemoteTransport, SFTP_OPEN_FLAGS, SshSftpTransport } from './ssh-sftp-client.ts'
 import { TransferManager } from './transfer-manager.ts'
 import type { TailHandle } from './transport-types.ts'
@@ -928,21 +929,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { targetPath: up.targetPath, ok: true as const }
     }
     if (up.backupBeforeOverwrite) {
-      try {
-        await up.transport.stat(up.targetPath)
-        const bak = `${up.targetPath}.bak`
-        try {
-          await up.transport.stat(bak)
-          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-          await up.transport.renameExact(up.targetPath, `${up.targetPath}.${stamp}.bak`)
-        } catch {
-          await up.transport.renameExact(up.targetPath, bak)
-        }
-      } catch {
-        // target didn't exist yet
-      }
+      // A failed backup aborts here, so the target is never replaced without its backup
+      await backupRemoteBeforeOverwrite(up.transport, up.targetPath)
     }
-    await up.transport.renameExact(up.tempPath, up.targetPath)
+    await up.transport.renameOverwrite(up.tempPath, up.targetPath)
     return { targetPath: up.targetPath, ok: true as const }
   })
 

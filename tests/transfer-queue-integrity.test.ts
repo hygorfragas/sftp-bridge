@@ -53,10 +53,18 @@ function createMemoryTransport(delayMs = 5, hostId = 'test-host'): MemoryTranspo
     async rename() {
       return ''
     },
-    async renameExact(oldPath, newPath) {
+    async renameOverwrite(oldPath, newPath) {
       await wait()
       const buf = files.get(oldPath)
       if (!buf) throw new Error(`ENOENT: ${oldPath}`)
+      files.set(newPath, buf)
+      files.delete(oldPath)
+    },
+    async renameNoOverwrite(oldPath, newPath) {
+      await wait()
+      const buf = files.get(oldPath)
+      if (!buf) throw new Error(`ENOENT: ${oldPath}`)
+      if (files.has(newPath)) throw new Error(`EEXIST: ${newPath}`)
       files.set(newPath, buf)
       files.delete(oldPath)
     },
