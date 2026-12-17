@@ -26,12 +26,22 @@ import {
 import { t } from '../shared/i18n/index.ts'
 import type {
   ArchiveFormat,
+  CompressCheckResult,
   EditorFilePayload,
+  ExtractCheckResult,
+  ExtractMode,
   FileEntry,
   HostProfile,
   SearchResultEntry
 } from '../shared/types.ts'
-import { buildCompressCommand, buildExtractCommand } from './archive-commands.ts'
+import {
+  buildCompressCommand,
+  buildExtractCheckCommand,
+  buildExtractCommand,
+  parseExtractCheckOutput,
+  resolveArchiveName,
+  suggestFreeArchiveName
+} from './archive-commands.ts'
 import { decodeEditorText } from './editor-text.ts'
 import { AlreadyExistsError } from './no-overwrite.ts'
 import { HostKeyVerificationError, hostKeyDecision, prepareHostKeyCheck } from './known-hosts.ts'
@@ -1396,16 +1406,54 @@ export class SshSftpTransport implements RemoteTransport {
     })
   }
 
-  async compress(cwd: string, names: string[], archiveName: string, format: ArchiveFormat): Promise<string> {
-    const plan = buildCompressCommand(cwd, names, archiveName, format)
+  async compress(
+    cwd: string,
+    names: string[],
+    archiveName: string,
+    format: ArchiveFormat,
+    replace = false
+  ): Promise<string> {
+    const plan = buildCompressCommand(cwd, names, archiveName, format, { replace })
     await this.execCommand(plan.command)
     return plan.outputPath
   }
 
-  async extract(archivePath: string, destinationDir: string, createSubfolder = false): Promise<string> {
-    const plan = buildExtractCommand(archivePath, destinationDir, createSubfolder)
+  /** lstat-based, so a dangling symlink also counts as existing. */
+  private pathExists(remotePath: string): Promise<boolean> {
+    return new Promise((res) => {
+      this.sftp.lstat(remotePath, (err) => res(!err))
+    })
+  }
+
+  async checkCompress(
+    cwd: string,
+    names: string[],
+    archiveName: string,
+    format: ArchiveFormat
+  ): Promise<CompressCheckResult> {
+    const { finalName, outputPath } = resolveArchiveName(cwd, names, archiveName, format)
+    const exists = await this.pathExists(outputPath)
+    const suggestedName = exists
+      ? await suggestFreeArchiveName(finalName, (name) => this.pathExists(posixJoin(cwd, name)))
+      : null
+    return { archivePath: outputPath, archiveName: finalName, exists, suggestedName }
+  }
+
+  async extract(
+    archivePath: string,
+    destinationDir: string,
+    createSubfolder = false,
+    options: { mode?: ExtractMode; subfolderName?: string } = {}
+  ): Promise<string> {
+    const plan = buildExtractCommand(archivePath, destinationDir, createSubfolder, options)
     await this.execCommand(plan.command)
     return plan.destinationDir
+  }
+
+  async checkExtract(archivePath: string, destinationDir: string, createSubfolder = false): Promise<ExtractCheckResult> {
+    const plan = buildExtractCheckCommand(archivePath, destinationDir, createSubfolder)
+    const stdout = await this.execCommand(plan.command)
+    return parseExtractCheckOutput(stdout, plan)
   }
 
   async searchRecursive(

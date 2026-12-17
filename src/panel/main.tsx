@@ -10,6 +10,7 @@ import type {
   ConflictDiffResult,
   ConnectionStatus,
   EditorFilePayload,
+  ExtractMode,
   FileEntry,
   HostConnectionState,
   HostProfile,
@@ -34,9 +35,11 @@ import { Icon } from './components/Icons.tsx'
 import { ImagePreview } from './components/ImagePreview.tsx'
 import { type ActiveTailSession, LogTailViewer } from './components/LogTailViewer.tsx'
 import {
+  CompressConflictModal,
   CompressModal,
   ConfirmDeleteModal,
   ConflictModal,
+  ExtractConflictModal,
   HostModal,
   type ModalState,
   PromptModal
@@ -58,7 +61,7 @@ import {
 
 type ActiveTab = 'local' | 'remote' | 'transfers'
 
-type PaneModalKind = 'mkdir' | 'newFile' | 'rename' | 'chmod' | 'compress' | 'delete'
+type PaneModalKind = 'mkdir' | 'newFile' | 'rename' | 'chmod' | 'compress' | 'delete' | 'compressConflict' | 'extractConflict'
 /** A pane modal acts on the endpoint and folder the pane listed when it opened, never on later ones. */
 type PaneModal = Extract<NonNullable<ModalState>, { kind: PaneModalKind }> & { endpoint: PaneEndpoint; path: string }
 /** The conflict dialog carries its resolution, bound to the source and target the check ran against. */
@@ -1356,6 +1359,80 @@ function App() {
     const endpoint = takeTarget(paneId, menuFrom)
     if (endpoint) setModal(make(endpoint, getPane(paneId).path))
   }
+
+  /** Extracts an archive of `paneId`'s endpoint; existing files are handled according to `mode`. */
+  const runExtract = async (
+    paneId: PaneId,
+    from: PaneEndpoint,
+    entry: FileEntry,
+    opts: { destinationDir: string; createSubfolder: boolean; subfolderName?: string; mode: ExtractMode }
+  ): Promise<void> => {
+    const endpoint = requireTarget(paneId, from)
+    notify(t('app.extract.running', { name: entry.name }))
+    const res = await requestWorker('fs.extract', {
+      side: endpoint.kind,
+      archivePath: entry.path,
+      ...opts,
+      hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
+    })
+    notify(t('app.extract.done', { path: res.extractedTo }))
+    await refreshPane(paneId)
+  }
+
+  /** Compresses `entries` of `paneId` into `archiveName`; `replace` replaces an existing archive. */
+  const runCompress = async (
+    paneId: PaneId,
+    from: PaneEndpoint,
+    cwd: string,
+    entries: FileEntry[],
+    archiveName: string,
+    format: ArchiveFormat,
+    replace: boolean
+  ): Promise<void> => {
+    const endpoint = requireTarget(paneId, from)
+    const res = await requestWorker('fs.compress', {
+      side: endpoint.kind,
+      cwd,
+      names: entries.map((e) => e.name),
+      archiveName,
+      format,
+      replace,
+      hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
+    })
+    notify(t('app.compress.done', { name: posixBasename(res.archivePath) }))
+    await refreshPane(paneId)
+  }
+
+  /**
+   * Checks the archive name first: an existing archive opens the conflict dialog instead of being
+   * replaced. Resolves to `false` when that dialog took over.
+   */
+  const compressOrAsk = async (
+    paneId: PaneId,
+    from: PaneEndpoint,
+    cwd: string,
+    entries: FileEntry[],
+    archiveName: string,
+    format: ArchiveFormat
+  ): Promise<boolean> => {
+    const endpoint = requireTarget(paneId, from)
+    const side = endpoint.kind
+    const check = await requestWorker('fs.compressCheck', {
+      side,
+      cwd,
+      names: entries.map((e) => e.name),
+      archiveName,
+      format,
+      hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
+    })
+    if (check.exists) {
+      setModal({ kind: 'compressConflict', paneId, side, endpoint, path: cwd, cwd, entries, format, check })
+      return false
+    }
+    await runCompress(paneId, endpoint, cwd, entries, check.archiveName, format, false)
+    return true
+  }
+
   const contextCallbacks = {
     onClose: () => setContextMenu(null),
     onOpenFolder: (paneId: PaneId, entry: FileEntry) => {
@@ -1387,17 +1464,27 @@ function App() {
     onExtract: (paneId: PaneId, entry: FileEntry, createSubfolder: boolean) => {
       const endpoint = takeTarget(paneId, menuFrom)
       if (!endpoint) return
-      notify(t('app.extract.running', { name: entry.name }))
-      void requestWorker('fs.extract', {
-        side: endpoint.kind,
-        archivePath: entry.path,
-        destinationDir: getPane(paneId).path,
-        createSubfolder,
-        hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
-      })
-        .then(async (res) => {
-          notify(t('app.extract.done', { path: res.extractedTo }))
-          await refreshPane(paneId)
+      const side = endpoint.kind
+      const hostId = endpoint.kind === 'remote' ? endpoint.hostId : undefined
+      const destinationDir = getPane(paneId).path
+      // Look before extracting: existing files are never overwritten without asking.
+      void requestWorker('fs.extractCheck', { side, archivePath: entry.path, destinationDir, createSubfolder, hostId })
+        .then(async (check) => {
+          if (check.checked && check.conflictCount === 0 && !check.truncated) {
+            await runExtract(paneId, endpoint, entry, { destinationDir, createSubfolder, mode: 'keep' })
+            return
+          }
+          setModal({
+            kind: 'extractConflict',
+            paneId,
+            side,
+            endpoint,
+            path: destinationDir,
+            entry,
+            destinationDir,
+            createSubfolder,
+            check
+          })
         })
         .catch((err) => notify(err instanceof Error ? err.message : String(err), true))
     },
@@ -2143,18 +2230,50 @@ function App() {
           entries={modal.entries}
           defaultFormat={modal.defaultFormat || settings.defaultArchiveFormat}
           onConfirm={async (archiveName, format) => {
-            const endpoint = requireTarget(modal.paneId, modal.endpoint)
-            const res = await requestWorker('fs.compress', {
-              side: endpoint.kind,
-              cwd: modal.path,
-              names: modal.entries.map((e) => e.name),
-              archiveName,
-              format,
-              hostId: endpoint.kind === 'remote' ? endpoint.hostId : undefined
-            })
-            notify(t('app.compress.done', { name: posixBasename(res.archivePath) }))
-            await refreshPane(modal.paneId)
+            return compressOrAsk(modal.paneId, modal.endpoint, modal.path, modal.entries, archiveName, format)
           }}
+          onClose={() => setModal(null)}
+        />
+      )}
+
+      {modal?.kind === 'compressConflict' && (
+        <CompressConflictModal
+          key={modal.check.archivePath}
+          check={modal.check}
+          onReplace={() =>
+            runCompress(modal.paneId, modal.endpoint, modal.cwd, modal.entries, modal.check.archiveName, modal.format, true)
+          }
+          onUseName={(name) => compressOrAsk(modal.paneId, modal.endpoint, modal.cwd, modal.entries, name, modal.format)}
+          onClose={() => setModal(null)}
+        />
+      )}
+
+      {modal?.kind === 'extractConflict' && (
+        <ExtractConflictModal
+          archiveName={modal.entry.name}
+          check={modal.check}
+          onOverwrite={() =>
+            runExtract(modal.paneId, modal.endpoint, modal.entry, {
+              destinationDir: modal.destinationDir,
+              createSubfolder: modal.createSubfolder,
+              mode: 'overwrite'
+            })
+          }
+          onKeepExisting={() =>
+            runExtract(modal.paneId, modal.endpoint, modal.entry, {
+              destinationDir: modal.destinationDir,
+              createSubfolder: modal.createSubfolder,
+              mode: 'keep'
+            })
+          }
+          onNewFolder={(folderName) =>
+            runExtract(modal.paneId, modal.endpoint, modal.entry, {
+              destinationDir: modal.destinationDir,
+              createSubfolder: true,
+              subfolderName: folderName,
+              mode: 'keep'
+            })
+          }
           onClose={() => setModal(null)}
         />
       )}
