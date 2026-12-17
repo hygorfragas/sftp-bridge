@@ -262,6 +262,15 @@ export function posixBasename(p: string): string {
   return idx < 0 ? cleaned : cleaned.slice(idx + 1)
 }
 
+/**
+ * True when `name` is usable as a single path segment: not empty, not `.` or `..`, and free of
+ * `/` and NUL. Names coming from an SFTP server (readdir, find output) are untrusted; a hostile
+ * server could return `../../.ssh/authorized_keys` to make a download write outside its target.
+ */
+export function isSafeEntryName(name: string): boolean {
+  return name !== '' && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\0')
+}
+
 /** Check if a buffer looks like binary content (contains null bytes in first 8 KiB) */
 export function looksBinary(buf: Uint8Array): boolean {
   const limit = Math.min(buf.length, 8192)

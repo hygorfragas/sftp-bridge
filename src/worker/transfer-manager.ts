@@ -1,6 +1,6 @@
 import { mkdir, open as openLocalFile, readdir, rename, stat, unlink } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { posixDirname, posixJoin } from '../shared/file-utils.ts'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import { isSafeEntryName, posixDirname, posixJoin } from '../shared/file-utils.ts'
 import { t } from '../shared/i18n/index.ts'
 import type {
   Side,
@@ -32,6 +32,8 @@ interface FileTask {
 
 interface InternalTransfer {
   item: TransferItem
+  /** Folder the user chose as destination; nothing of this transfer may be written outside it. */
+  targetRoot: string
   backupBeforeOverwrite: boolean
   files: FileTask[] | null
   abortReason: 'pause' | 'cancel' | null
@@ -58,6 +60,34 @@ const PIPELINE_CONCURRENCY = 24
 const PART_SUFFIX = '.orca-sftp.part'
 
 type LocalFileHandle = Awaited<ReturnType<typeof openLocalFile>>
+
+/**
+ * True when `candidate` lies strictly inside `root`. Local paths are compared after resolving
+ * them; remote paths lexically after POSIX normalization, since remote roots may be relative.
+ */
+function isInsideRoot(side: Side, root: string, candidate: string): boolean {
+  if (side === 'local') {
+    const rel = relative(resolve(root), resolve(candidate))
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+  }
+  // posixJoin treats an empty directory as `/`, so the root must too.
+  const r = root ? posix.normalize(root).replace(/\/+$/, '') : ''
+  const c = posix.normalize(candidate)
+  if (r === '.') return c !== '.' && c !== '..' && !c.startsWith('../') && !c.startsWith('/')
+  return c.length > r.length + 1 && c.startsWith(`${r}/`)
+}
+
+/**
+ * Joins an untrusted entry name (from an SFTP listing or the panel) below `parentDir` and refuses
+ * it unless the name is a single path segment and the result stays inside `root`.
+ */
+function joinTargetChild(side: Side, root: string, parentDir: string, name: string): string {
+  const candidate = side === 'remote' ? posixJoin(parentDir, name) : join(parentDir, name)
+  if (!isSafeEntryName(name) || !isInsideRoot(side, root, candidate)) {
+    throw new Error(t('worker.error.unsafeTargetName', { name }))
+  }
+  return candidate
+}
 
 async function readLocalRange(fd: LocalFileHandle, buf: Buffer, len: number, position: number): Promise<number> {
   let filled = 0
@@ -206,6 +236,7 @@ export class TransferManager {
 
       this.transfers.set(id, {
         item,
+        targetRoot: input.targetDir,
         backupBeforeOverwrite: Boolean(input.backupBeforeOverwrite),
         files: null,
         abortReason: null,
@@ -412,7 +443,7 @@ export class TransferManager {
           : null
 
       if (!entry.files) {
-        entry.files = await this.expandFileTasks(entry.item, sourceTransport)
+        entry.files = await this.expandFileTasks(entry.item, sourceTransport, entry.targetRoot)
         entry.item.filesTotal = entry.files.length
         entry.item.totalBytes = entry.files.reduce((acc, f) => acc + f.size, 0)
         this.scheduleEmit(false)
@@ -501,8 +532,13 @@ export class TransferManager {
 
   private async expandFileTasks(
     item: TransferItem,
-    sourceTransport: RemoteTransport | null
+    sourceTransport: RemoteTransport | null,
+    targetRoot: string
   ): Promise<FileTask[]> {
+    // The item name comes from the panel (a listing or the rename dialog): it must be one path
+    // segment that lands inside the chosen target folder before anything is created there.
+    joinTargetChild(item.targetSide, targetRoot, targetRoot, item.name)
+
     if (!item.isDirectory) {
       let size = item.totalBytes
       if (item.sourceSide === 'local') {
@@ -530,7 +566,7 @@ export class TransferManager {
         const entries = await readdir(localDir, { withFileTypes: true })
         for (const e of entries) {
           const src = join(localDir, e.name)
-          const dst = item.targetSide === 'remote' ? posixJoin(targetDir, e.name) : join(targetDir, e.name)
+          const dst = joinTargetChild(item.targetSide, item.targetPath, targetDir, e.name)
           if (e.isDirectory()) {
             await walkLocal(src, dst)
           } else if (e.isFile()) {
@@ -551,7 +587,8 @@ export class TransferManager {
       const walkRemote = async (remoteDir: string, targetDir: string) => {
         const { entries } = await sourceTransport.listDir(remoteDir)
         for (const e of entries) {
-          const dst = item.targetSide === 'remote' ? posixJoin(targetDir, e.name) : join(targetDir, e.name)
+          // e.name is the server's readdir filename: never trust it to stay inside the target.
+          const dst = joinTargetChild(item.targetSide, item.targetPath, targetDir, e.name)
           if (e.isDirectory && !e.isSymlink) {
             await walkRemote(e.path, dst)
           } else if (!e.isDirectory) {

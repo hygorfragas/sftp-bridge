@@ -71,6 +71,7 @@ export default {
   'worker.error.invalidFolderName': 'Nombre de carpeta no válido.',
   'worker.error.invalidFileName': 'Nombre de archivo no válido.',
   'worker.error.invalidNewName': 'Nombre nuevo no válido.',
+  'worker.error.unsafeTargetName': 'Rechazado "{name}": este nombre escribiría fuera de la carpeta de destino.',
   'worker.error.deleteRootBlocked': 'Bloqueado por seguridad: no se permite eliminar "/".',
   'worker.error.deletePathBlocked': 'Bloqueado por seguridad para esta ruta: {path}',
   'worker.error.invalidMode': 'Permisos no válidos. Usa formato octal, como 644 o 755.',
