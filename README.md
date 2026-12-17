@@ -30,7 +30,7 @@ SFTP bridge built into the **Orca IDE** sidebar with unified support for:
 - **Recursive search in subfolders:** finds files in deep directories both locally and remotely (`find`) and opens them straight in the editor or preview.
 - **Live log viewer (`tail -f`):** follow remote or local logs as they stream, with a real-time filter, scroll pause and line wrapping.
 - **Quick editor + Markdown and image preview:** edit `.md`, `.txt`, `.srt`, `.json`, `.yml`, `.env` and code right in the panel (`⌘S` / `⌘F`), toggle **Edit ↔ Preview** for Markdown files, and view images (`.png`, `.jpg`, `.svg`, `.webp`, `.gif`) with zoom without downloading them.
-- **Context menu (right click):** upload/download (normal or priority), edit, view image, `tail -f`, compress (`.zip` / `.tar.gz` on the server or locally), extract (`.zip`, `.tar.gz`, `.tgz`, `.tar`, `.tar.bz2`, `.tar.xz`, `.gz`, `.7z`, `.rar`), new folder, new file, rename, copy path, `chmod` and delete with confirmation.
+- **Context menu (right click):** upload/download (normal or priority), edit, view image, `tail -f`, compress (`.zip` / `.tar.gz` on the server or locally), extract (`.zip`, `.tar.gz`, `.tgz`, `.tar`, `.tar.bz2`, `.tar.xz`, `.gz`, `.7z`, `.rar`; compressing and extracting run without a time limit and can be cancelled), new folder, new file, rename, copy path, `chmod` and delete with confirmation.
 - **Languages:** the panel, messages and notifications follow Orca's interface language — English, Português (Brasil), Español and Deutsch; any other language falls back to English. Command and setting names in Orca's settings stay in English, since Orca does not translate plugin manifests.
 
 ## Development and validation

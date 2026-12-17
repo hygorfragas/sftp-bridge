@@ -189,6 +189,18 @@ export interface CompressCheckResult {
   suggestedName: string | null
 }
 
+/**
+ * State of a long-running archive job (compress, extract, extract check) as `archive.wait`
+ * reports it. `unknown`: the worker does not know the job (already reported, or the worker
+ * restarted meanwhile).
+ */
+export type ArchiveJobState =
+  | { status: 'running' }
+  | { status: 'done'; check?: ExtractCheckResult }
+  | { status: 'failed'; error: string }
+  | { status: 'cancelled' }
+  | { status: 'unknown' }
+
 export type TransferDirection = 'upload' | 'download' | 'remote-to-remote'
 
 export type TransferStatus =
