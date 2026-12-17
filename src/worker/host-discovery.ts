@@ -164,6 +164,16 @@ export async function readLocalSshConfig(): Promise<ParsedSshConfigHost[]> {
   }
 }
 
+/**
+ * The username a saved binding contributes. The host dialog has no username field in OpenSSH
+ * mode (the alias defines the user), yet older versions stored a hidden default of `root` there,
+ * which must not turn into login attempts as root.
+ */
+function bindingUsername(binding: StoredHostBinding | undefined): string | undefined {
+  if (!binding || binding.authMethod === 'openssh') return undefined
+  return binding.username || undefined
+}
+
 export function mergeDiscoveredHosts(params: {
   orcaHosts: OrcaHostListItem[]
   orcaEnvs: OrcaEnvironmentItem[]
@@ -219,7 +229,7 @@ export function mergeDiscoveredHosts(params: {
       sshAlias: binding?.sshAlias || cfg?.alias || h.name,
       hostname: binding?.hostname || cfg?.hostname || h.name,
       port: binding?.port || cfg?.port || 22,
-      username: binding?.username || cfg?.user,
+      username: bindingUsername(binding) || cfg?.user,
       identityFile: binding?.identityFile || cfg?.identityFile,
       authMethod: binding?.authMethod || 'openssh',
       orcaSshTargetId: h.id,
@@ -254,7 +264,7 @@ export function mergeDiscoveredHosts(params: {
     const resolvedAlias = binding?.sshAlias || linkedSsh?.name || cfgMatch?.alias
     // Prefer live VPN IP from Orca's connected endpoint over potentially stale MagicDNS hostnames in ~/.ssh/config
     const resolvedHostname = binding?.hostname || vpnHost || cfgMatch?.hostname
-    const resolvedUsername = binding?.username || cfgMatch?.user
+    const resolvedUsername = bindingUsername(binding) || cfgMatch?.user
     const hasUsableTransport = Boolean(binding || resolvedAlias || vpnHost)
 
     const envOrcaStatus: 'connected' | 'connecting' | 'disconnected' = linkedSsh
@@ -319,11 +329,13 @@ export function mergeDiscoveredHosts(params: {
       id: b.id,
       name: b.name,
       kind: 'manual',
-      sourceLabel: t('worker.hosts.manual', { user: b.username, host: b.hostname }),
+      sourceLabel: bindingUsername(b)
+        ? t('worker.hosts.manual', { user: b.username, host: b.hostname })
+        : t('worker.hosts.manualNoUser', { host: b.hostname }),
       sshAlias: b.sshAlias,
       hostname: b.hostname,
       port: b.port || 22,
-      username: b.username,
+      username: bindingUsername(b),
       identityFile: b.identityFile,
       authMethod: b.authMethod,
       defaultRemotePath: b.defaultRemotePath,

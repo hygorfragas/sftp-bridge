@@ -50,7 +50,7 @@ export function HostModal({
   const [name, setName] = useState(initial?.name || '')
   const [hostname, setHostname] = useState(initial?.hostname || '')
   const [port, setPort] = useState(String(initial?.port || 22))
-  const [username, setUsername] = useState(initial?.username || 'root')
+  const [username, setUsername] = useState(initial?.username || '')
   const [authMethod, setAuthMethod] = useState<AuthMethod>(
     initial?.authMethod || (initial?.sshAlias ? 'openssh' : 'agent')
   )
@@ -79,7 +79,9 @@ export function HostModal({
         name: name.trim() || hostname.trim() || sshAlias.trim(),
         hostname: hostname.trim() || sshAlias.trim(),
         port: Number.parseInt(port, 10) || 22,
-        username: username.trim() || 'root',
+        // Empty means "as OpenSSH would log in" (User from ~/.ssh/config, else the local user name).
+        // The OpenSSH mode has no username field: its alias (or user@host) defines the user.
+        username: authMethod === 'openssh' ? '' : username.trim(),
         authMethod,
         sshAlias: authMethod === 'openssh' ? sshAlias.trim() || hostname.trim() : undefined,
         identityFile: authMethod === 'key' ? identityFile.trim() : undefined,
@@ -157,7 +159,11 @@ export function HostModal({
 
             <div class="field">
               <label>{t('dialogs.host.username')}</label>
-              <input value={username} placeholder="root" onInput={(e) => setUsername((e.target as HTMLInputElement).value)} />
+              <input
+                value={username}
+                placeholder={t('dialogs.host.usernamePlaceholder')}
+                onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
+              />
             </div>
           </>
         )}

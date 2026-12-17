@@ -1,0 +1,129 @@
+import { execFile } from 'node:child_process'
+import { homedir, userInfo } from 'node:os'
+import { join } from 'node:path'
+
+/**
+ * The user's effective OpenSSH client configuration for a target, as printed by `ssh -G`.
+ *
+ * `ssh -G` evaluates ~/.ssh/config, /etc/ssh/ssh_config, Host/Match blocks and the command-line
+ * options exactly like a real connection would, prints the result and exits without connecting.
+ */
+
+/** OpenSSH `StrictHostKeyChecking` values; `ssh -G` prints yes as `true` and no/off as `false`. */
+export type StrictHostKeyChecking = 'yes' | 'accept-new' | 'no' | 'ask'
+
+/** Host key policy the plugin applies; `ask` is never effective because the plugin cannot prompt. */
+export type HostKeyPolicy = Exclude<StrictHostKeyChecking, 'ask'>
+
+export interface EffectiveSshConfig {
+  user?: string
+  strictHostKeyChecking?: StrictHostKeyChecking
+  /** `UserKnownHostsFile` entries in order; the first one is where OpenSSH records new keys. */
+  userKnownHostsFiles: string[]
+  globalKnownHostsFiles: string[]
+  /** `HashKnownHosts`: record new known_hosts names hashed. */
+  hashKnownHosts: boolean
+}
+
+export function parseStrictHostKeyChecking(value: string | undefined): StrictHostKeyChecking | undefined {
+  switch (value?.trim().toLowerCase()) {
+    case 'true':
+    case 'yes':
+      return 'yes'
+    case 'false':
+    case 'no':
+    case 'off':
+      return 'no'
+    case 'ask':
+      return 'ask'
+    case 'accept-new':
+      return 'accept-new'
+    default:
+      return undefined
+  }
+}
+
+function expandTilde(path: string): string {
+  if (path === '~') return homedir()
+  return path.startsWith('~/') ? join(homedir(), path.slice(2)) : path
+}
+
+function fileList(value: string | undefined): string[] {
+  if (!value) return []
+  const files = value.split(/\s+/).filter((f) => f && f.toLowerCase() !== 'none')
+  return files.map(expandTilde)
+}
+
+/** Parses `ssh -G` output (`keyword value` per line, keywords in lower case). */
+export function parseSshG(output: string): EffectiveSshConfig {
+  const values = new Map<string, string>()
+  for (const raw of output.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    const space = line.search(/\s/)
+    const key = (space === -1 ? line : line.slice(0, space)).toLowerCase()
+    const value = space === -1 ? '' : line.slice(space + 1).trim()
+    // Single-valued options are printed once; keep the first occurrence like OpenSSH does.
+    if (!values.has(key)) values.set(key, value)
+  }
+  return {
+    user: values.get('user') || undefined,
+    strictHostKeyChecking: parseStrictHostKeyChecking(values.get('stricthostkeychecking')),
+    userKnownHostsFiles: fileList(values.get('userknownhostsfile')),
+    globalKnownHostsFiles: fileList(values.get('globalknownhostsfile')),
+    hashKnownHosts: values.get('hashknownhosts')?.toLowerCase() === 'yes'
+  }
+}
+
+const SSH_G_TIMEOUT_MS = 5_000
+const cache = new Map<string, Promise<EffectiveSshConfig | null>>()
+
+/**
+ * Runs `ssh -G <args> <target>` once per distinct argument list for the lifetime of the worker.
+ * Resolves to `null` when `ssh` is not installed or cannot evaluate the configuration; callers
+ * then keep the plugin's defaults.
+ */
+export function resolveSshConfig(args: readonly string[], target: string): Promise<EffectiveSshConfig | null> {
+  const key = JSON.stringify([...args, target])
+  let pending = cache.get(key)
+  if (!pending) {
+    pending = new Promise((resolve) => {
+      execFile(
+        'ssh',
+        ['-G', ...args, target],
+        { timeout: SSH_G_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+        (err, stdout) => resolve(err ? null : parseSshG(stdout))
+      )
+    })
+    cache.set(key, pending)
+  }
+  return pending
+}
+
+/** The local account name, which OpenSSH uses when no `User` is configured. */
+export function localUserName(): string | undefined {
+  try {
+    const name = userInfo().username
+    if (name) return name
+  } catch {
+    // No passwd entry for the current uid: fall back to the environment.
+  }
+  return process.env.USER || process.env.USERNAME || undefined
+}
+
+/**
+ * The host key policy the plugin applies for one connection target:
+ * - `yes` from the target's own setting, or from the host's primary entry (its ~/.ssh/config
+ *   alias), wins: a direct-IP or VPN fallback must not weaken a host the user marked strict.
+ * - `ask` (OpenSSH's default) and an unknown setting (no `ssh`) become `accept-new`, the plugin's
+ *   behaviour for unknown hosts, because a background plugin cannot ask.
+ * - `accept-new` and `no` are kept as configured.
+ */
+export function effectiveHostKeyPolicy(
+  own: StrictHostKeyChecking | undefined,
+  primary?: StrictHostKeyChecking | undefined
+): HostKeyPolicy {
+  if (own === 'yes' || primary === 'yes') return 'yes'
+  if (own === 'accept-new' || own === 'no') return own
+  return 'accept-new'
+}

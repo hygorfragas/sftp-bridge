@@ -27,6 +27,7 @@ export default {
   'dialogs.host.hostPlaceholder': '100.x.y.z o dominio.com',
   'dialogs.host.port': 'Puerto',
   'dialogs.host.username': 'Usuario',
+  'dialogs.host.usernamePlaceholder': 'De ~/.ssh/config o, si no, tu usuario local',
   'dialogs.host.keyPath': 'Ruta de la clave privada',
   'dialogs.host.passphrase': 'Frase de contraseña de la clave (opcional)',
   'dialogs.host.secretKeepCurrent': '•••••••• (si lo dejas vacío, se conserva la actual)',
