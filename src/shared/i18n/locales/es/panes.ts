@@ -88,6 +88,7 @@ export default {
   'panes.editor.lineCount_other': '{count} líneas',
   'panes.editor.modified': 'Modificado (⌘S para guardar)',
   'panes.editor.saved': 'Guardado',
+  'panes.editor.readOnlyNotUtf8': 'Solo lectura: no es texto UTF-8 válido',
 
   // QuickHubPopover
   'panes.hub.ariaLabel': 'Centro de SFTP Bridge',

@@ -87,6 +87,7 @@ export default {
   'panes.editor.lineCount_other': '{count} lines',
   'panes.editor.modified': 'Modified (⌘S to save)',
   'panes.editor.saved': 'Saved',
+  'panes.editor.readOnlyNotUtf8': 'Read-only: not valid UTF-8 text',
 
   // QuickHubPopover
   'panes.hub.ariaLabel': 'SFTP Bridge hub',
