@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
-import { lstat, readdir, stat } from 'node:fs/promises'
+import { chmod, lstat, readdir, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -134,4 +134,27 @@ export async function startExecSshServer(
         server.close(() => res())
       })
   }
+}
+
+/**
+ * Stands in for the ssh client: runs the last argument like sshd does (`sh -c` in a new session)
+ * and relays its output. Like a real ssh client, being killed does not stop the remote command.
+ */
+export async function writeFakeSsh(dir: string): Promise<string> {
+  const fakeSsh = join(dir, 'fake-ssh.mjs')
+  await writeFile(
+    fakeSsh,
+    [
+      `#!${process.execPath}`,
+      `import { spawn } from 'node:child_process'`,
+      `const cmd = process.argv[process.argv.length - 1]`,
+      `const child = spawn('/bin/sh', ['-c', cmd], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })`,
+      `child.stdout.pipe(process.stdout)`,
+      `child.stderr.pipe(process.stderr)`,
+      `child.on('close', (code) => process.exit(code ?? 255))`,
+      `process.on('SIGTERM', () => process.exit(255))`
+    ].join('\n')
+  )
+  await chmod(fakeSsh, 0o755)
+  return fakeSsh
 }

@@ -47,9 +47,10 @@ import {
   type ExecChannel,
   type ExecOpener,
   openSshExecOpener,
+  type RemoteCommandOptions,
   startRemoteCommand
 } from './remote-exec.ts'
-import { commandTask, type CommandOptions, type RunningCommand, type RunningTask } from './running-command.ts'
+import { commandTask, type RunningCommand, type RunningTask } from './running-command.ts'
 import { decodeEditorText } from './editor-text.ts'
 import { AlreadyExistsError } from './no-overwrite.ts'
 import { HostKeyVerificationError, hostKeyDecision, prepareHostKeyCheck } from './known-hosts.ts'
@@ -316,7 +317,6 @@ function openSshHostKeyError(
 async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
   sftp: SftpLike
   openExec: ExecOpener
-  streamCommand: (cmd: string, onChunk: (chunk: string) => void, onClose: (reason?: string) => void) => TailHandle
   destroy: () => void
   onClose: (cb: () => void) => void
 }> {
@@ -450,29 +450,9 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
       // One `ssh ... -- <command>` process per command; no time limit (see startRemoteCommand).
       const openExec = openSshExecOpener([...extraArgs, target])
 
-      const streamCommand = (
-        cmd: string,
-        onChunk: (chunk: string) => void,
-        onClose: (reason?: string) => void
-      ): TailHandle => {
-        const tailProc = spawn('ssh', [...extraArgs, target, '--', cmd], {
-          stdio: ['ignore', 'pipe', 'pipe']
-        })
-        tailProc.stdout.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
-        tailProc.stderr.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
-        tailProc.on('error', (err) => onClose(err.message))
-        tailProc.on('close', (code) => onClose(code ? t('worker.tail.streamClosed', { code }) : undefined))
-        return {
-          stop: () => {
-            if (!tailProc.killed) tailProc.kill('SIGTERM')
-          }
-        }
-      }
-
       resolvePromise({
         sftp: sftpInstance,
         openExec,
-        streamCommand,
         destroy: () => {
           try {
             sftpInstance.end()
@@ -513,7 +493,6 @@ async function createSsh2Session(
 ): Promise<{
   sftp: SftpLike
   openExec: ExecOpener
-  streamCommand: (cmd: string, onChunk: (chunk: string) => void, onClose: (reason?: string) => void) => TailHandle
   destroy: () => void
   onClose: (cb: () => void) => void
 }> {
@@ -664,46 +643,9 @@ async function createSsh2Session(
             })
           })
 
-        const streamCommand = (
-          cmd: string,
-          onChunk: (chunk: string) => void,
-          onClose: (reason?: string) => void
-        ): TailHandle => {
-          let activeStream: { close?: () => void; end?: () => void; signal?: (s: string) => void } | null = null
-          let stopped = false
-          client.exec(cmd, (execErr, stream) => {
-            if (execErr) {
-              onClose(execErr.message)
-              return
-            }
-            if (stopped) {
-              stream.close()
-              return
-            }
-            activeStream = stream
-            stream.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
-            stream.stderr.on('data', (d: Buffer) => onChunk(d.toString('utf8')))
-            stream.on('close', (code: number | null) =>
-              onClose(code ? t('worker.tail.streamClosed', { code }) : undefined)
-            )
-          })
-          return {
-            stop: () => {
-              stopped = true
-              try {
-                activeStream?.signal?.('TERM')
-                activeStream?.close?.()
-              } catch {
-                // ignore
-              }
-            }
-          }
-        }
-
         resolvePromise({
           sftp: sftp as unknown as SftpLike,
           openExec,
-          streamCommand,
           destroy: () => {
             try {
               sftp.end()
@@ -739,11 +681,6 @@ export class SshSftpTransport implements RemoteTransport {
   private readonly openExec: ExecOpener
   /** Remote commands that are still running; stopped before the connection is closed. */
   private readonly running = new Set<RunningCommand>()
-  private readonly streamCommand: (
-    cmd: string,
-    onChunk: (chunk: string) => void,
-    onClose: (reason?: string) => void
-  ) => TailHandle
   private readonly destroyFn: () => void
 
   private constructor(params: {
@@ -752,11 +689,6 @@ export class SshSftpTransport implements RemoteTransport {
     mode: 'openssh-sftp' | 'ssh2-sftp'
     sftp: SftpLike
     openExec: ExecOpener
-    streamCommand: (
-      cmd: string,
-      onChunk: (chunk: string) => void,
-      onClose: (reason?: string) => void
-    ) => TailHandle
     destroy: () => void
     onClose: (cb: () => void) => void
   }) {
@@ -765,7 +697,6 @@ export class SshSftpTransport implements RemoteTransport {
     this.mode = params.mode
     this.sftp = this.guardRequests(params.sftp)
     this.openExec = params.openExec
-    this.streamCommand = params.streamCommand
     this.destroyFn = params.destroy
     params.onClose(() => this.markClosed())
     params.sftp.once('end', () => this.markClosed())
@@ -1416,7 +1347,7 @@ export class SshSftpTransport implements RemoteTransport {
   }
 
   /** Runs a remote command (no time limit) that `destroy()` stops before closing the connection. */
-  private run(command: string, options: CommandOptions = {}): RunningCommand {
+  private run(command: string, options: RemoteCommandOptions = {}): RunningCommand {
     const running = startRemoteCommand(this.openExec, command, options)
     this.running.add(running)
     void running.outcome.finally(() => this.running.delete(running))
@@ -1539,7 +1470,17 @@ export class SshSftpTransport implements RemoteTransport {
   ): TailHandle {
     const n = Math.max(10, Math.min(2000, lines))
     const cmd = `tail -n ${n} -F ${shellQuotePosix(remotePath)}`
-    return this.streamCommand(cmd, onChunk, onClose)
+    // A cancellable remote command like the archive jobs: closing the exec channel alone would
+    // leave `tail -F` running on the host forever (sshd sends no SIGHUP without a tty).
+    const command = this.run(cmd, { onOutput: (text) => onChunk(text) })
+    void command.outcome.then((outcome) =>
+      onClose(
+        outcome.code
+          ? t('worker.tail.streamClosed', { code: outcome.code })
+          : outcome.stderr.trim() || undefined
+      )
+    )
+    return { stop: () => command.cancel() }
   }
 
   /**

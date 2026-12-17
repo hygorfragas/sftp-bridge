@@ -10,7 +10,8 @@ import type {
 import type { RunningTask } from './running-command.ts'
 
 export interface TailHandle {
-  stop: () => void
+  /** Stops the tail process (on a remote host too) and resolves once it has stopped. */
+  stop: () => Promise<void>
 }
 
 export interface RemoteStat {

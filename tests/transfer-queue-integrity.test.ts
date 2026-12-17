@@ -151,7 +151,7 @@ function createMemoryTransport(delayMs = 5, hostId = 'test-host'): MemoryTranspo
       return { results: [], truncated: false }
     },
     startTail() {
-      return { stop: () => {} }
+      return { stop: async () => {} }
     },
     destroy() {}
   }
