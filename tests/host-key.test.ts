@@ -1,0 +1,424 @@
+import { createHmac, generateKeyPairSync, randomBytes } from 'node:crypto'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { Server as Ssh2ServerType, utils as Ssh2Utils } from 'ssh2'
+import '../src/protocol.ts'
+import {
+  appendKnownHost,
+  checkHostKey,
+  hostMatches,
+  knownHostsName,
+  knownKeyTypes,
+  orderHostKeyAlgorithms,
+  parseKnownHosts,
+  prepareHostKeyCheck
+} from '../src/worker/known-hosts.ts'
+import * as workerMod from '../dist/worker.mjs'
+
+const require = createRequire(import.meta.url)
+const { Server: Ssh2Server, utils } = require('ssh2') as { Server: typeof Ssh2ServerType; utils: typeof Ssh2Utils }
+
+function newRsaKey(): { privatePem: string; publicBlob: Buffer } {
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+    publicKeyEncoding: { type: 'pkcs1', format: 'pem' }
+  })
+  const parsed = utils.parseKey(privateKey)
+  if (parsed instanceof Error) throw parsed
+  return { privatePem: privateKey, publicBlob: parsed.getPublicSSH() }
+}
+
+function fakeBlob(type: string, payload: string): Buffer {
+  const t = Buffer.from(type)
+  const p = Buffer.from(payload)
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(t.length)
+  const plen = Buffer.alloc(4)
+  plen.writeUInt32BE(p.length)
+  return Buffer.concat([len, t, plen, p])
+}
+
+function hashedHost(name: string): string {
+  const salt = randomBytes(20)
+  const hash = createHmac('sha1', salt).update(name).digest()
+  return `|1|${salt.toString('base64')}|${hash.toString('base64')}`
+}
+
+const ED_A = fakeBlob('ssh-ed25519', 'key-a')
+const ED_B = fakeBlob('ssh-ed25519', 'key-b')
+const RSA_A = fakeBlob('ssh-rsa', 'rsa-a')
+const line = (hosts: string, blob: Buffer, marker = ''): string =>
+  `${marker ? `${marker} ` : ''}${hosts} ${blob.subarray(4, 4 + blob.readUInt32BE(0)).toString()} ${blob.toString('base64')}`
+
+// ---------------------------------------------------------------- known_hosts matcher (unit)
+
+test('knownHostsName uses [host]:port only for non-default ports', () => {
+  assert.equal(knownHostsName('Example.COM', 22), 'example.com')
+  assert.equal(knownHostsName('10.0.0.5', 2222), '[10.0.0.5]:2222')
+})
+
+test('hostMatches handles plain names, comma lists, wildcards, negation and hashed entries', () => {
+  assert.ok(hostMatches('example.com', 'example.com'))
+  assert.ok(hostMatches('example.com', 'other.org,EXAMPLE.com,10.0.0.1'))
+  assert.ok(!hostMatches('example.com', 'other.org'))
+  assert.ok(hostMatches('[10.0.0.5]:2222', '[10.0.0.5]:2222'))
+  assert.ok(!hostMatches('10.0.0.5', '[10.0.0.5]:2222'), 'port 22 lookup must not match a [host]:port entry')
+  assert.ok(!hostMatches('[10.0.0.5]:2222', '10.0.0.5'), 'non-22 lookup must not match a bare host entry')
+  assert.ok(hostMatches('web1.example.com', '*.example.com'))
+  assert.ok(hostMatches('web1.example.com', 'web?.example.com'))
+  assert.ok(!hostMatches('web1.example.com', '*.example.com,!web1.example.com'))
+  assert.ok(!hostMatches('webXexample.com', 'web1.example.com'), 'dots are literal')
+  assert.ok(hostMatches('[10.0.0.5]:2222', hashedHost('[10.0.0.5]:2222')))
+  assert.ok(!hostMatches('[10.0.0.5]:2223', hashedHost('[10.0.0.5]:2222')))
+  assert.ok(!hostMatches('example.com', '|1|bad|entry'))
+})
+
+test('checkHostKey: plain, hashed and port entries match; differing key is "changed"; unknown host is "unknown"', () => {
+  const entries = parseKnownHosts(
+    [
+      '# comment',
+      '',
+      line('example.com,192.0.2.1', ED_A),
+      line(hashedHost('hashed.example'), ED_A),
+      line('[192.0.2.9]:2222', ED_A),
+      'garbage-line'
+    ].join('\n')
+  )
+  assert.deepEqual(checkHostKey(entries, 'example.com', ED_A), { status: 'match', line: 3 })
+  assert.deepEqual(checkHostKey(entries, '192.0.2.1', ED_A), { status: 'match', line: 3 })
+  assert.deepEqual(checkHostKey(entries, 'hashed.example', ED_A), { status: 'match', line: 4 })
+  assert.deepEqual(checkHostKey(entries, '[192.0.2.9]:2222', ED_A), { status: 'match', line: 5 })
+  assert.deepEqual(checkHostKey(entries, 'example.com', ED_B), { status: 'changed', line: 3 })
+  assert.deepEqual(checkHostKey(entries, 'hashed.example', ED_B), { status: 'changed', line: 4 })
+  assert.deepEqual(checkHostKey(entries, '192.0.2.9', ED_A), { status: 'unknown' })
+  assert.deepEqual(checkHostKey(entries, 'new.example', ED_A), { status: 'unknown' })
+})
+
+test('checkHostKey: any recorded key of a host matches; a known host presenting an unrecorded type is refused', () => {
+  const entries = parseKnownHosts([line('multi.example', ED_A), line('multi.example', RSA_A)].join('\n'))
+  assert.deepEqual(checkHostKey(entries, 'multi.example', ED_A), { status: 'match', line: 1 })
+  assert.deepEqual(checkHostKey(entries, 'multi.example', RSA_A), { status: 'match', line: 2 })
+  const edOnly = parseKnownHosts(line('ed.example', ED_A))
+  assert.equal(checkHostKey(edOnly, 'ed.example', RSA_A).status, 'changed')
+})
+
+test('checkHostKey: @revoked rejects the key, @cert-authority lines are ignored', () => {
+  const entries = parseKnownHosts(
+    [line('*', ED_B, '@revoked'), line('*.example.com', ED_A, '@cert-authority'), line('a.example.com', ED_B)].join('\n')
+  )
+  assert.deepEqual(checkHostKey(entries, 'a.example.com', ED_B), { status: 'revoked', line: 1 })
+  // The CA line does not make b.example.com "known".
+  assert.deepEqual(checkHostKey(entries, 'b.example.com', ED_A), { status: 'unknown' })
+  // A revoked line does not make a host "known" either.
+  assert.deepEqual(checkHostKey(entries, 'c.example.com', ED_A), { status: 'unknown' })
+})
+
+test('known key types are offered first so the server presents its recorded key', () => {
+  const entries = parseKnownHosts([line('h', RSA_A), line('h', ED_A), line('other', ED_B)].join('\n'))
+  assert.deepEqual(knownKeyTypes(entries, 'h'), ['ssh-rsa', 'ssh-ed25519'])
+  const available = ['ssh-ed25519', 'ecdsa-sha2-nistp256', 'rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa']
+  assert.deepEqual(orderHostKeyAlgorithms(['ssh-rsa'], available), [
+    'rsa-sha2-512',
+    'rsa-sha2-256',
+    'ssh-rsa',
+    'ssh-ed25519',
+    'ecdsa-sha2-nistp256'
+  ])
+  assert.deepEqual(orderHostKeyAlgorithms([], available), available)
+  assert.deepEqual(orderHostKeyAlgorithms(['sk-ssh-ed25519@openssh.com'], available), available)
+})
+
+test('unknown host is appended to known_hosts (0700 dir, 0600 file) and matches afterwards; mismatch is not appended', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'sftp-bridge-kh-'))
+  try {
+    const path = join(home, '.ssh', 'known_hosts')
+    const check = await prepareHostKeyCheck('192.0.2.7', 2200, ['ssh-ed25519'], path)
+    assert.equal((await check.verify(ED_A)).status, 'unknown')
+    assert.equal(await readFile(path, 'utf8'), `[192.0.2.7]:2200 ssh-ed25519 ${ED_A.toString('base64')}\n`)
+    assert.equal((await stat(path)).mode & 0o777, 0o600)
+    assert.equal((await stat(join(home, '.ssh'))).mode & 0o777, 0o700)
+
+    const again = await prepareHostKeyCheck('192.0.2.7', 2200, ['ssh-ed25519'], path)
+    assert.equal((await again.verify(ED_A)).status, 'match')
+    assert.equal((await again.verify(ED_B)).status, 'changed')
+    assert.equal((await readFile(path, 'utf8')).split('\n').filter(Boolean).length, 1)
+
+    // Appending to a file without a trailing newline keeps lines separate.
+    await writeFile(path, line('x.example', ED_B))
+    await appendKnownHost(path, 'y.example', ED_A)
+    assert.deepEqual(parseKnownHosts(await readFile(path, 'utf8')).map((e) => e.hosts), ['x.example', 'y.example'])
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------- end to end (real ssh2 server)
+
+type AuthMode = 'password' | 'keyboard' | 'any'
+
+async function startServer(mode: AuthMode): Promise<{
+  port: number
+  password: string
+  hostKey: Buffer
+  connections: () => number
+  authAttempts: () => number
+  keyboardAnswers: string[][]
+  close: () => Promise<void>
+}> {
+  const key = newRsaKey()
+  const password = 'host-key-test-pass'
+  let connections = 0
+  let authAttempts = 0
+  const keyboardAnswers: string[][] = []
+  const clients = new Set<{ end: () => void }>()
+  const server = new Ssh2Server({ hostKeys: [key.privatePem] }, (client) => {
+    connections++
+    clients.add(client)
+    client.on('close', () => clients.delete(client))
+    client.on('authentication', (ctx) => {
+      authAttempts++
+      if (mode === 'any') return ctx.accept()
+      if (mode === 'password') {
+        if (ctx.method === 'password' && ctx.password === password) return ctx.accept()
+        return ctx.reject(['password'])
+      }
+      if (ctx.method !== 'keyboard-interactive') return ctx.reject(['keyboard-interactive'])
+      ctx.prompt(
+        [
+          { prompt: 'Password: ', echo: false },
+          { prompt: 'Verification code: ', echo: false }
+        ],
+        (answers) => {
+          keyboardAnswers.push(answers)
+          if (answers[0] === password) ctx.accept()
+          else ctx.reject(['keyboard-interactive'])
+        }
+      )
+    })
+    client.on('ready', () => {
+      client.on('session', (accept) => {
+        accept().on('sftp', (acceptSftp) => {
+          const sftp = acceptSftp()
+          const dirAttrs = { mode: 0o040755, size: 0, uid: 0, gid: 0, atime: 0, mtime: 0 }
+          let listed = false
+          sftp.on('REALPATH', (reqId) => sftp.name(reqId, [{ filename: '/root', longname: '/root', attrs: dirAttrs }]))
+          sftp.on('STAT', (reqId) => sftp.attrs(reqId, dirAttrs))
+          sftp.on('LSTAT', (reqId) => sftp.attrs(reqId, dirAttrs))
+          sftp.on('OPENDIR', (reqId) => {
+            listed = false
+            sftp.handle(reqId, Buffer.from('d1'))
+          })
+          sftp.on('READDIR', (reqId) => {
+            if (listed) return sftp.status(reqId, 1 /* EOF */)
+            listed = true
+            sftp.name(reqId, [{ filename: 'a.txt', longname: 'a.txt', attrs: { ...dirAttrs, mode: 0o100644, size: 1 } }])
+          })
+          sftp.on('CLOSE', (reqId) => sftp.status(reqId, 0 /* OK */))
+        })
+      })
+    })
+    client.on('error', () => undefined)
+  })
+  await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()))
+  return {
+    port: (server.address() as { port: number }).port,
+    password,
+    hostKey: key.publicBlob,
+    connections: () => connections,
+    authAttempts: () => authAttempts,
+    keyboardAnswers,
+    close: () =>
+      new Promise<void>((res) => {
+        for (const c of clients) c.end()
+        server.close(() => res())
+      })
+  }
+}
+
+/** Runs `fn` with HOME (and so ~/.ssh/known_hosts) pointing at a fresh temp dir; the real ~/.ssh is never touched. */
+async function withTempHome(fn: (home: string) => Promise<void>, extraEnv: Record<string, string | undefined> = {}): Promise<void> {
+  const home = await mkdtemp(join(tmpdir(), 'sftp-bridge-hk-home-'))
+  const env = { HOME: home, SSH_AUTH_SOCK: undefined, ...extraEnv }
+  const saved: Record<string, string | undefined> = {}
+  for (const [k, v] of Object.entries(env)) {
+    saved[k] = process.env[k]
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  try {
+    await fn(home)
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+async function mount() {
+  return mountWorker(workerMod, {
+    host: mockHost({ results: { 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true } } })
+  })
+}
+
+type Worker = Awaited<ReturnType<typeof mount>>
+
+/** Mounts the worker and always deactivates it, so a failed assertion cannot leave a connection open. */
+async function withWorker(fn: (worker: Worker) => Promise<void>): Promise<void> {
+  const worker = await mount()
+  try {
+    await fn(worker)
+  } finally {
+    await worker.request('connection.disconnect', {}).catch(() => undefined)
+    await worker.deactivate()
+  }
+}
+
+async function savePasswordHost(worker: Worker, port: number, password: string) {
+  const saved = await worker.request('hosts.save', {
+    name: 'Host Key Test',
+    hostname: '127.0.0.1',
+    port,
+    username: 'tester',
+    authMethod: 'password',
+    password,
+    defaultRemotePath: '/root'
+  })
+  return saved.host.id
+}
+
+test('E2E: ssh2 path refuses a host whose key differs from known_hosts, before sending the password', async () => {
+  const srv = await startServer('password')
+  try {
+    await withTempHome(async (home) => {
+      const name = `[127.0.0.1]:${srv.port}`
+      await mkdir(join(home, '.ssh'), { mode: 0o700 })
+      await writeFile(join(home, '.ssh', 'known_hosts'), `${line(name, newRsaKey().publicBlob)}\n`, { mode: 0o600 })
+
+      await withWorker(async (worker) => {
+        const hostId = await savePasswordHost(worker, srv.port, srv.password)
+        await assert.rejects(
+          () => worker.request('connection.connect', { hostId }),
+          (err: unknown) =>
+            err instanceof Error &&
+            err.message.includes(name) &&
+            /changed/i.test(err.message) &&
+            /man-in-the-middle/i.test(err.message)
+        )
+        assert.equal(srv.authAttempts(), 0, 'no credentials may reach a host with a changed key')
+      })
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('E2E: ssh2 path refuses a host key marked @revoked', async () => {
+  const srv = await startServer('password')
+  try {
+    await withTempHome(async (home) => {
+      await mkdir(join(home, '.ssh'), { mode: 0o700 })
+      await writeFile(join(home, '.ssh', 'known_hosts'), `${line('*', srv.hostKey, '@revoked')}\n`)
+      await withWorker(async (worker) => {
+        const hostId = await savePasswordHost(worker, srv.port, srv.password)
+        await assert.rejects(() => worker.request('connection.connect', { hostId }), /revoked/i)
+        assert.equal(srv.authAttempts(), 0)
+      })
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('E2E: ssh2 path records an unknown host in known_hosts and accepts its recorded key afterwards', async () => {
+  const srv = await startServer('password')
+  try {
+    await withTempHome(async (home) => {
+      await withWorker(async (worker) => {
+        const hostId = await savePasswordHost(worker, srv.port, srv.password)
+        const first = await worker.request('connection.connect', { hostId })
+        assert.equal(first.connection.transportMode, 'ssh2-sftp')
+
+        const khPath = join(home, '.ssh', 'known_hosts')
+        const expected = `[127.0.0.1]:${srv.port} ssh-rsa ${srv.hostKey.toString('base64')}\n`
+        assert.equal(await readFile(khPath, 'utf8'), expected)
+        assert.equal((await stat(khPath)).mode & 0o777, 0o600)
+
+        const second = await worker.request('connection.connect', { hostId, forceReconnect: true })
+        assert.equal(second.connection.connected, true)
+        assert.equal(await readFile(khPath, 'utf8'), expected, 'a matching key is not appended again')
+      })
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('E2E: keyboard-interactive sends the password only to the password prompt', async () => {
+  const srv = await startServer('keyboard')
+  try {
+    await withTempHome(async () => {
+      await withWorker(async (worker) => {
+        const hostId = await savePasswordHost(worker, srv.port, srv.password)
+        const res = await worker.request('connection.connect', { hostId })
+        assert.equal(res.connection.connected, true)
+        assert.deepEqual(srv.keyboardAnswers, [[srv.password, '']])
+      })
+    })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('E2E: when OpenSSH rejects the host key, the plugin does not fall back to an ssh2 connection', async () => {
+  const srv = await startServer('any')
+  const binDir = await mkdtemp(join(tmpdir(), 'sftp-bridge-hk-bin-'))
+  try {
+    // Stand-in for `ssh` that fails exactly like OpenSSH on a changed host key.
+    const fakeSsh = join(binDir, 'ssh')
+    await writeFile(
+      fakeSsh,
+      [
+        '#!/bin/sh',
+        "cat >&2 <<'EOF'",
+        '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@',
+        '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @',
+        '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@',
+        'IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!',
+        'Host key verification failed.',
+        'EOF',
+        'exit 255',
+        ''
+      ].join('\n')
+    )
+    await chmod(fakeSsh, 0o755)
+    await withTempHome(
+      async () => {
+        await withWorker(async (worker) => {
+          const saved = await worker.request('hosts.save', {
+            name: 'OpenSSH Host',
+            hostname: '127.0.0.1',
+            port: srv.port,
+            username: 'tester',
+            authMethod: 'openssh',
+            defaultRemotePath: '/root'
+          })
+          await assert.rejects(
+            () => worker.request('connection.connect', { hostId: saved.host.id }),
+            (err: unknown) => err instanceof Error && /changed/i.test(err.message) && /man-in-the-middle/i.test(err.message)
+          )
+          assert.equal(srv.connections(), 0, 'no ssh2 fallback connection may be attempted')
+        })
+      },
+      { PATH: `${binDir}:${process.env.PATH ?? ''}` }
+    )
+  } finally {
+    await srv.close()
+    await rm(binDir, { recursive: true, force: true })
+  }
+})
