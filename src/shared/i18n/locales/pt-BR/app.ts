@@ -25,6 +25,7 @@ export default {
   'app.finder.uploading': 'Enviando do Finder: {name}...',
   'app.finder.uploaded_one': '{count} arquivo enviado do Finder para {dir}',
   'app.finder.uploaded_other': '{count} arquivos enviados do Finder para {dir}',
+  'app.finder.diffUnavailable': 'Arquivos que você arrasta de fora do Orca não podem ser comparados antes do envio.',
 
   'app.workspace.localSynced': 'Local sincronizado com {workspace}',
   'app.workspace.fallbackName': 'workspace',
@@ -52,6 +53,8 @@ export default {
   'app.pane.readyHint': 'Pronto para abrir ponte SFTP em {host} ({source}).',
   'app.pane.manageHosts': 'Gerenciar hosts',
   'app.pane.manageConnections': 'Gerenciar conexões',
+  'app.pane.listingChanged': '{endpoint} não mostra mais os arquivos aos quais esta ação se destinava. Nada foi alterado.',
+  'app.pane.listingNotReady': '{endpoint} ainda não carregou nenhuma pasta. Tente novamente quando ela estiver carregada.',
   'app.pane.noEndpointHint': 'Escolha um servidor no título acima ou configure uma nova conexão SSH/SFTP.',
   'app.pane.newConnection': 'Nova conexão',
 
