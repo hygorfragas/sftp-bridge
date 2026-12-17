@@ -18,7 +18,8 @@ test('worker handles local FS, quick editor, compress/extract, bookmarks and com
       })
     })
 
-    const boot = await worker.request('app.bootstrap')
+    // The panel sends Orca's UI language; worker messages must follow it.
+    const boot = await worker.request('app.bootstrap', { locale: 'de-DE' })
     assert.ok(typeof boot.localHome === 'string' && boot.localHome.length > 0)
     assert.equal(boot.settings.defaultLayout, 'tabs')
 
@@ -73,8 +74,9 @@ test('worker handles local FS, quick editor, compress/extract, bookmarks and com
     const statusText = await worker.command('sftp.status')
     assert.ok(
       typeof statusText === 'string' &&
-        (statusText.includes('Desconectado') || statusText.includes('Conectado em')) &&
-        statusText.includes('0 ativa(s)')
+        (statusText.startsWith('Getrennt') || statusText.startsWith('Verbunden mit')) &&
+        statusText.includes('0 aktiv'),
+      `status command should answer in German: ${String(statusText)}`
     )
 
     // Verify list includes our created archive & marks it as archive

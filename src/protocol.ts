@@ -26,6 +26,8 @@ declare module 'orca' {
   interface PluginRequests {
     // Bootstrap & settings
     'app.bootstrap': {
+      /** `locale`: the panel's resolved UI language, so worker messages, notifications and the status bar follow Orca's language. */
+      input: { locale?: string }
       output: {
         localHome: string
         settings: PluginUserSettings

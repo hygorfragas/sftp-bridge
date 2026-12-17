@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks'
+import { t } from '../../shared/i18n/index.ts'
 import type { FileEntry, PaneId } from '../../shared/types.ts'
 import { Icon } from './Icons.tsx'
 
@@ -73,7 +74,7 @@ export function ContextMenu({
       {single?.isDirectory && (
         <button class="ctx-item" onClick={() => run(() => callbacks.onOpenFolder(menu.paneId, single))}>
           <span class="ctx-item-left">
-            <Icon name="folder" size={13} /> Abrir pasta
+            <Icon name="folder" size={13} /> {t('dialogs.contextMenu.openFolder')}
           </span>
         </button>
       )}
@@ -96,7 +97,8 @@ export function ContextMenu({
             onClick={() => run(() => callbacks.onTransfer(menu.paneId, menu.entries, 'high'))}
           >
             <span class="ctx-item-left">
-              <Icon name="chevrons-up" size={13} /> {menu.transferLabel} (Prioritário)
+              <Icon name="chevrons-up" size={13} />{' '}
+              {t('dialogs.contextMenu.transferHighPriority', { label: menu.transferLabel })}
             </span>
           </button>
         </>
@@ -108,26 +110,26 @@ export function ContextMenu({
           {single.isImage && (
             <button class="ctx-item" onClick={() => run(() => callbacks.onPreviewImage(menu.paneId, single))}>
               <span class="ctx-item-left">
-                <Icon name="image" size={13} /> Visualizar imagem
+                <Icon name="image" size={13} /> {t('dialogs.contextMenu.previewImage')}
               </span>
             </button>
           )}
           <button class="ctx-item" onClick={() => run(() => callbacks.onEdit(menu.paneId, single, false))}>
             <span class="ctx-item-left">
-              <Icon name="edit" size={13} /> {single.isEditableText ? 'Editar arquivo' : 'Abrir no editor'}
+              <Icon name="edit" size={13} /> {single.isEditableText ? t('dialogs.contextMenu.editFile') : t('dialogs.contextMenu.openInEditor')}
             </span>
           </button>
           {!single.isEditableText && !single.isImage && (
             <button class="ctx-item" onClick={() => run(() => callbacks.onEdit(menu.paneId, single, true))}>
               <span class="ctx-item-left">
-                <Icon name="file-text" size={13} /> Forçar abrir como texto
+                <Icon name="file-text" size={13} /> {t('dialogs.contextMenu.forceOpenAsText')}
               </span>
             </button>
           )}
           {!single.isImage && (
             <button class="ctx-item" onClick={() => run(() => callbacks.onTailLog(menu.paneId, single))}>
               <span class="ctx-item-left">
-                <Icon name="terminal" size={13} /> Acompanhar ao vivo (tail -f)
+                <Icon name="terminal" size={13} /> {t('dialogs.contextMenu.tailLive')}
               </span>
             </button>
           )}
@@ -139,12 +141,12 @@ export function ContextMenu({
           <div class="ctx-sep" />
           <button class="ctx-item" onClick={() => run(() => callbacks.onCompress(menu.paneId, menu.entries, 'zip'))}>
             <span class="ctx-item-left">
-              <Icon name="archive" size={13} /> Compactar (.zip)...
+              <Icon name="archive" size={13} /> {t('dialogs.contextMenu.compressZip')}
             </span>
           </button>
           <button class="ctx-item" onClick={() => run(() => callbacks.onCompress(menu.paneId, menu.entries, 'tar.gz'))}>
             <span class="ctx-item-left">
-              <Icon name="archive" size={13} /> Compactar (.tar.gz)...
+              <Icon name="archive" size={13} /> {t('dialogs.contextMenu.compressTarGz')}
             </span>
           </button>
         </>
@@ -154,12 +156,12 @@ export function ContextMenu({
         <>
           <button class="ctx-item" onClick={() => run(() => callbacks.onExtract(menu.paneId, single, false))}>
             <span class="ctx-item-left">
-              <Icon name="archive" size={13} /> Descompactar aqui
+              <Icon name="archive" size={13} /> {t('dialogs.contextMenu.extractHere')}
             </span>
           </button>
           <button class="ctx-item" onClick={() => run(() => callbacks.onExtract(menu.paneId, single, true))}>
             <span class="ctx-item-left">
-              <Icon name="folder" size={13} /> Descompactar em pasta
+              <Icon name="folder" size={13} /> {t('dialogs.contextMenu.extractToFolder')}
             </span>
           </button>
         </>
@@ -168,12 +170,12 @@ export function ContextMenu({
       <div class="ctx-sep" />
       <button class="ctx-item" onClick={() => run(() => callbacks.onNewFolder(menu.paneId))}>
         <span class="ctx-item-left">
-          <Icon name="plus" size={13} /> Nova pasta
+          <Icon name="plus" size={13} /> {t('dialogs.contextMenu.newFolder')}
         </span>
       </button>
       <button class="ctx-item" onClick={() => run(() => callbacks.onNewFile(menu.paneId))}>
         <span class="ctx-item-left">
-          <Icon name="file-text" size={13} /> Novo arquivo
+          <Icon name="file-text" size={13} /> {t('dialogs.contextMenu.newFile')}
         </span>
       </button>
 
@@ -182,17 +184,17 @@ export function ContextMenu({
           <div class="ctx-sep" />
           <button class="ctx-item" onClick={() => run(() => callbacks.onRename(menu.paneId, single))}>
             <span class="ctx-item-left">
-              <Icon name="edit" size={13} /> Renomear
+              <Icon name="edit" size={13} /> {t('dialogs.common.rename')}
             </span>
           </button>
           <button class="ctx-item" onClick={() => run(() => callbacks.onCopyPath(single))}>
             <span class="ctx-item-left">
-              <Icon name="copy" size={13} /> Copiar caminho
+              <Icon name="copy" size={13} /> {t('dialogs.contextMenu.copyPath')}
             </span>
           </button>
           <button class="ctx-item" onClick={() => run(() => callbacks.onChmod(menu.paneId, single))}>
             <span class="ctx-item-left">
-              <Icon name="lock" size={13} /> Permissões (chmod)
+              <Icon name="lock" size={13} /> {t('dialogs.contextMenu.permissions')}
             </span>
           </button>
         </>
@@ -201,7 +203,7 @@ export function ContextMenu({
       <div class="ctx-sep" />
       <button class="ctx-item" onClick={() => run(() => callbacks.onRefresh(menu.paneId))}>
         <span class="ctx-item-left">
-          <Icon name="refresh" size={13} /> Atualizar
+          <Icon name="refresh" size={13} /> {t('dialogs.contextMenu.refresh')}
         </span>
       </button>
 
@@ -210,7 +212,8 @@ export function ContextMenu({
           <div class="ctx-sep" />
           <button class="ctx-item danger" onClick={() => run(() => callbacks.onDelete(menu.paneId, menu.entries))}>
             <span class="ctx-item-left">
-              <Icon name="trash" size={13} /> Excluir{menu.entries.length > 1 ? ` (${menu.entries.length})` : ''}
+              <Icon name="trash" size={13} /> {t('dialogs.common.delete')}
+              {menu.entries.length > 1 ? ` (${menu.entries.length})` : ''}
             </span>
           </button>
         </>

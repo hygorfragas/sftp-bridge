@@ -6,6 +6,7 @@ import {
   shellQuotePosix,
   stripArchiveExtension
 } from '../shared/file-utils.ts'
+import { t } from '../shared/i18n/index.ts'
 import type { ArchiveFormat, ArchiveType } from '../shared/types.ts'
 
 export interface ArchiveCommandPlan {
@@ -21,6 +22,15 @@ export interface ExtractCommandPlan {
 }
 
 /**
+ * Shell snippet that prints a (translated) message to stderr. The message is single-quote escaped
+ * and printed through `printf '%s\n'`, so quotes, `$`, backslashes or `%` in a translation are
+ * printed literally and can never end the string or inject a command.
+ */
+function stderrLine(message: string): string {
+  return `printf '%s\\n' ${shellQuotePosix(message)} >&2`
+}
+
+/**
  * Builds a POSIX shell command to compress one or more relative names inside `cwd`.
  * Every path argument is strictly single-quote escaped to prevent command injection.
  */
@@ -31,16 +41,16 @@ export function buildCompressCommand(
   format: ArchiveFormat
 ): ArchiveCommandPlan {
   if (!names.length) {
-    throw new Error('Selecione ao menos um arquivo ou pasta para compactar.')
+    throw new Error(t('worker.archive.noItems'))
   }
   for (const name of names) {
     if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\0')) {
-      throw new Error(`Nome inválido para compactação: "${name}"`)
+      throw new Error(t('worker.archive.invalidItemName', { name }))
     }
   }
   const cleanName = archiveName.trim().replace(/^\/+/, '')
   if (!cleanName || cleanName.includes('/') || cleanName.includes('\0')) {
-    throw new Error('Nome do arquivo compactado inválido.')
+    throw new Error(t('worker.archive.invalidArchiveName'))
   }
 
   const finalName =
@@ -60,7 +70,7 @@ export function buildCompressCommand(
   if (format === 'zip') {
     const command = [
       `cd ${quotedCwd}`,
-      `&& (command -v zip >/dev/null 2>&1 || { echo "Ferramenta 'zip' não instalada no servidor." >&2; exit 127; })`,
+      `&& (command -v zip >/dev/null 2>&1 || { ${stderrLine(t('worker.archive.toolMissingOnServer', { tool: 'zip' }))}; exit 127; })`,
       `&& zip -r -q ${quotedArchive} -- ${quotedItems}`
     ].join(' ')
     return { command, outputPath, format }
@@ -68,7 +78,7 @@ export function buildCompressCommand(
 
   const command = [
     `cd ${quotedCwd}`,
-    `&& (command -v tar >/dev/null 2>&1 || { echo "Ferramenta 'tar' não instalada no servidor." >&2; exit 127; })`,
+    `&& (command -v tar >/dev/null 2>&1 || { ${stderrLine(t('worker.archive.toolMissingOnServer', { tool: 'tar' }))}; exit 127; })`,
     `&& tar -czf ${quotedArchive} -- ${quotedItems}`
   ].join(' ')
   return { command, outputPath, format }
@@ -85,7 +95,7 @@ export function buildExtractCommand(
   const filename = posixBasename(archivePath)
   const archiveType = detectArchiveType(filename)
   if (!archiveType) {
-    throw new Error(`Extensão não suportada para descompactação: "${filename}"`)
+    throw new Error(t('worker.archive.unsupportedExtension', { name: filename }))
   }
 
   const baseDest = destinationDir || posixDirname(archivePath)
@@ -99,7 +109,7 @@ export function buildExtractCommand(
   let extractCmd: string
   switch (archiveType) {
     case 'zip':
-      extractCmd = `(command -v unzip >/dev/null 2>&1 && unzip -o -q ${quotedArchive} -d ${quotedTarget}) || (command -v python3 >/dev/null 2>&1 && python3 -m zipfile -e ${quotedArchive} ${quotedTarget}) || { echo "Ferramenta 'unzip' não encontrada." >&2; exit 127; }`
+      extractCmd = `(command -v unzip >/dev/null 2>&1 && unzip -o -q ${quotedArchive} -d ${quotedTarget}) || (command -v python3 >/dev/null 2>&1 && python3 -m zipfile -e ${quotedArchive} ${quotedTarget}) || { ${stderrLine(t('worker.archive.toolNotFound', { tool: 'unzip' }))}; exit 127; }`
       break
     case 'tar.gz':
     case 'tgz':
@@ -121,10 +131,10 @@ export function buildExtractCommand(
       break
     }
     case '7z':
-      extractCmd = `(command -v 7z >/dev/null 2>&1 || { echo "Ferramenta '7z' não instalada." >&2; exit 127; }) && 7z x -y ${quotedArchive} -o${quotedTarget}`
+      extractCmd = `(command -v 7z >/dev/null 2>&1 || { ${stderrLine(t('worker.archive.toolMissing', { tool: '7z' }))}; exit 127; }) && 7z x -y ${quotedArchive} -o${quotedTarget}`
       break
     case 'rar':
-      extractCmd = `(command -v unrar >/dev/null 2>&1 && unrar x -o+ ${quotedArchive} ${quotedTarget}/) || (command -v 7z >/dev/null 2>&1 && 7z x -y ${quotedArchive} -o${quotedTarget}) || { echo "Ferramenta 'unrar' ou '7z' não instalada." >&2; exit 127; }`
+      extractCmd = `(command -v unrar >/dev/null 2>&1 && unrar x -o+ ${quotedArchive} ${quotedTarget}/) || (command -v 7z >/dev/null 2>&1 && 7z x -y ${quotedArchive} -o${quotedTarget}) || { ${stderrLine(t('worker.archive.toolsMissing', { tool: 'unrar', alt: '7z' }))}; exit 127; }`
       break
   }
 

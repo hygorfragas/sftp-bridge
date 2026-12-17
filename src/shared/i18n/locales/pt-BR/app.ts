@@ -1,0 +1,113 @@
+import type en from '../en/app.ts'
+
+export default {
+  'app.endpoint.local': 'Local',
+  'app.endpoint.remote': 'Remoto',
+
+  'app.connection.connected': 'Conectado a {host}',
+  'app.connection.disconnected': 'Desconectado de {host}',
+
+  'app.sync.enabled': 'Navegação sincronizada (🔗) ativada',
+  'app.sync.disabled': 'Navegação sincronizada desativada',
+  'app.sync.folderMissing': 'Sync: pasta "{name}" não existe em {endpoint}',
+  'app.sync.cannotGoUp': 'Sync: não foi possível subir pasta em {endpoint}',
+
+  'app.transfer.needRemote': 'Selecione ao menos um servidor remoto para transferir arquivos.',
+  'app.transfer.needConnected': 'Conecte os servidores envolvidos antes de transferir arquivos.',
+  'app.transfer.upload': 'Upload',
+  'app.transfer.download': 'Download',
+  'app.transfer.queued_one': '{count} item na fila ({direction})',
+  'app.transfer.queued_other': '{count} itens na fila ({direction})',
+
+  'app.finder.needRemote': 'Conecte-se a um host remoto antes de arrastar arquivos do Finder.',
+  'app.finder.queued_one': '{count} arquivo do Finder na fila',
+  'app.finder.queued_other': '{count} arquivos do Finder na fila',
+  'app.finder.uploading': 'Enviando do Finder: {name}...',
+  'app.finder.uploaded_one': '{count} arquivo enviado do Finder para {dir}',
+  'app.finder.uploaded_other': '{count} arquivos enviados do Finder para {dir}',
+
+  'app.workspace.localSynced': 'Local sincronizado com {workspace}',
+  'app.workspace.fallbackName': 'workspace',
+  'app.workspace.noneFocused': 'Nenhum workspace focado na Orca para sincronizar.',
+
+  'app.hosts.removed': 'Conexão removida',
+  'app.hosts.refreshed_one': '{count} host atualizado',
+  'app.hosts.refreshed_other': '{count} hosts atualizados',
+
+  'app.transfers.runningOne': '{name} ({percent}%)',
+  'app.transfers.runningMany_one': '{count} transferindo ({percent}%)',
+  'app.transfers.runningMany_other': '{count} transferindo ({percent}%)',
+
+  'app.extract.running': 'Descompactando {name}...',
+  'app.extract.done': 'Extraído em {path}',
+  'app.copyPath.done': 'Caminho copiado',
+
+  'app.pane.sendTo': 'Enviar para {target}',
+  'app.pane.downloadToLocal': 'Baixar para Local',
+  'app.pane.bindSsh': 'Vincular SSH em {host}',
+  'app.pane.connectTo': 'Conectar a {host}',
+  'app.pane.bindSshHint':
+    'Servidor Orca Remoto encontrado via VPN ({endpoint}). Configure o vínculo SSH uma vez para navegar via SFTP.',
+  'app.pane.endpointFallback': 'endpoint',
+  'app.pane.readyHint': 'Pronto para abrir ponte SFTP em {host} ({source}).',
+  'app.pane.manageHosts': 'Gerenciar hosts',
+  'app.pane.manageConnections': 'Gerenciar conexões',
+  'app.pane.noEndpointHint': 'Escolha um servidor no título acima ou configure uma nova conexão SSH/SFTP.',
+  'app.pane.newConnection': 'Nova conexão',
+
+  'app.header.status.connected_one': '{count} sessão SFTP conectada',
+  'app.header.status.connected_other': '{count} sessões SFTP conectadas',
+  'app.header.status.connecting': 'Conectando / reconectando sessão SFTP...',
+  'app.header.status.none': 'Nenhuma sessão SFTP conectada',
+  'app.header.connectionsPill': 'Abrir / fechar Gerenciador de Conexões e Hosts SFTP',
+  'app.header.connecting': 'Conectando...',
+  'app.header.onlineCount': '{count} online',
+  'app.header.offline': 'Offline',
+  'app.header.syncOn': 'Navegação Sincronizada ATIVA ({left} ⇄ {right})',
+  'app.header.syncOff': 'Ativar Navegação Sincronizada ({left} ⇄ {right})',
+  'app.header.transferQueue': 'Abrir / fechar fila de transferências',
+  'app.header.goToWorkspace': 'Ir para o diretório do Workspace ativo na Orca',
+  'app.header.connections': 'Conexões e Hosts SFTP (abrir / fechar)',
+  'app.header.quickHub': 'Central SFTP (abrir / fechar)',
+  'app.header.layoutTooNarrow': 'Amplie a barra lateral (≥ 520 px) para ativar o modo Dividido',
+  'app.header.layoutToSplit': 'Alternar para modo Dividido (lado a lado)',
+  'app.header.layoutToTabs': 'Alternar para modo Abas (compacto)',
+
+  'app.tabs.transfers': 'Transferências',
+  'app.tabs.transfersShort': 'Transf.',
+  'app.tabs.transferQueue': 'Fila de Transferências',
+  'app.split.dragToResize': 'Arraste para redimensionar',
+  'app.drawer.paused_one': '{count} pausada',
+  'app.drawer.paused_other': '{count} pausadas',
+  'app.drawer.completed_one': '{count} concluída',
+  'app.drawer.completed_other': '{count} concluídas',
+
+  'app.editor.saved': 'Salvo: {name}',
+  'app.editor.reloaded': 'Arquivo recarregado',
+
+  'app.mkdir.title': 'Nova pasta ({endpoint})',
+  'app.mkdir.label': 'Nome da pasta',
+  'app.mkdir.placeholder': 'minha-pasta',
+  'app.mkdir.confirm': 'Criar pasta',
+  'app.mkdir.done': 'Pasta "{name}" criada',
+
+  'app.newFile.title': 'Novo arquivo ({endpoint})',
+  'app.newFile.label': 'Nome do arquivo',
+  'app.newFile.placeholder': 'notas.md',
+  'app.newFile.confirm': 'Criar e abrir',
+  'app.newFile.done': 'Arquivo "{name}" criado',
+
+  'app.rename.action': 'Renomear',
+  'app.rename.label': 'Novo nome',
+  'app.rename.done': 'Renomeado para "{name}"',
+
+  'app.chmod.title': 'Permissões (chmod) — {name}',
+  'app.chmod.current': 'Atual: {permissions} ({octal})',
+  'app.chmod.label': 'Modo octal (ex.: 644, 755, 600)',
+  'app.chmod.confirm': 'Aplicar',
+  'app.chmod.done': 'Permissões alteradas para {mode}',
+
+  'app.compress.done': 'Compactado: {name}',
+  'app.delete.done_one': '{count} item excluído',
+  'app.delete.done_other': '{count} itens excluídos'
+} satisfies Record<keyof typeof en, string>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks'
 import { deduplicateHostsForDisplay } from '../../shared/host-display.ts'
+import { t } from '../../shared/i18n/index.ts'
 import type {
   HostConnectionState,
   HostProfile,
@@ -33,10 +34,10 @@ function stateDotClass(state: HostConnectionState): string {
 }
 
 function stateLabel(state: HostConnectionState): string {
-  if (state === 'connected') return 'Conectado'
-  if (state === 'connecting') return 'Reconectando...'
-  if (state === 'error') return 'Erro na conexão'
-  return 'Desconectado'
+  if (state === 'connected') return t('panes.common.state.connected')
+  if (state === 'connecting') return t('panes.common.state.reconnecting')
+  if (state === 'error') return t('panes.common.state.connectionError')
+  return t('panes.common.state.disconnected')
 }
 
 export function ConnectionsManager(props: ConnectionsManagerProps) {
@@ -97,8 +98,8 @@ export function ConnectionsManager(props: ConnectionsManagerProps) {
           <div class="conn-row-info">
             <div class="conn-row-title">
               <span class="conn-row-name">{host.name}</span>
-              {inLeft && <span class="pill running">Esq</span>}
-              {inRight && <span class="pill running">Dir</span>}
+              {inLeft && <span class="pill running">{t('panes.common.leftShort')}</span>}
+              {inRight && <span class="pill running">{t('panes.common.rightShort')}</span>}
             </div>
             <div class="conn-row-sub">
               <span>{stateLabel(state)}</span>
@@ -118,49 +119,49 @@ export function ConnectionsManager(props: ConnectionsManagerProps) {
               {!inRight && (
                 <button
                   class="btn xs"
-                  title="Abrir este servidor no painel Direito"
+                  title={t('panes.connections.openRightTitle')}
                   onClick={() => void props.onAssignToPane('right', { kind: 'remote', hostId: host.id }).then(props.onClose)}
                 >
-                  Dir
+                  {t('panes.common.rightShort')}
                 </button>
               )}
               {!inLeft && (
                 <button
                   class="btn xs"
-                  title="Abrir este servidor no painel Esquerdo (Remoto × Remoto)"
+                  title={t('panes.connections.openLeftTitle')}
                   onClick={() => void props.onAssignToPane('left', { kind: 'remote', hostId: host.id }).then(props.onClose)}
                 >
-                  Esq
+                  {t('panes.common.leftShort')}
                 </button>
               )}
               <button
                 class="icon-btn"
-                title="Reconectar sessão SFTP"
+                title={t('panes.connections.reconnectTitle')}
                 onClick={() => void props.onConnect(host.id, true)}
               >
                 <Icon name="refresh" size={12} />
               </button>
               <button
                 class="btn xs ghost"
-                title="Desconectar sessão SFTP"
+                title={t('panes.connections.disconnectTitle')}
                 onClick={() => void props.onDisconnect(host.id)}
               >
-                Desconectar
+                {t('panes.common.disconnect')}
               </button>
             </>
           ) : state === 'connecting' ? (
-            <span class="pill paused">Conectando...</span>
+            <span class="pill paused">{t('panes.common.connecting')}</span>
           ) : (
             <button
               class="btn xs primary"
               onClick={() => void props.onConnect(host.id, false)}
             >
-              Conectar
+              {t('panes.common.connect')}
             </button>
           )}
           <button
             class="icon-btn"
-            title="Configurar / editar SSH deste host"
+            title={t('panes.connections.editTitle')}
             onClick={() => props.onEditHost(host)}
           >
             <Icon name="settings" size={13} />
@@ -176,18 +177,18 @@ export function ConnectionsManager(props: ConnectionsManagerProps) {
         <div class="editor-title-wrap">
           <div class="editor-title">
             <Icon name="server" size={14} />
-            <span>Conexões e Hosts SFTP</span>
+            <span>{t('panes.connections.title')}</span>
           </div>
         </div>
 
         <div class="header-actions">
-          <button class="icon-btn" title="Atualizar hosts da Orca e ~/.ssh/config" onClick={props.onRefreshHosts}>
+          <button class="icon-btn" title={t('panes.connections.refreshTitle')} onClick={props.onRefreshHosts}>
             <Icon name="refresh" size={14} />
           </button>
           <button class="btn primary xs" onClick={() => props.onEditHost(undefined)}>
-            <Icon name="plus" size={12} /> Nova conexão
+            <Icon name="plus" size={12} /> {t('panes.common.newConnection')}
           </button>
-          <button class="icon-btn" title="Fechar (Esc)" onClick={props.onClose}>
+          <button class="icon-btn" title={t('panes.common.closeEsc')} onClick={props.onClose}>
             <Icon name="close" size={14} />
           </button>
         </div>
@@ -197,13 +198,13 @@ export function ConnectionsManager(props: ConnectionsManagerProps) {
         <input
           class="search-input"
           style={{ height: '26px', paddingLeft: '8px' }}
-          placeholder="Filtrar hosts por nome, IP ou tipo..."
+          placeholder={t('panes.connections.filterPlaceholder')}
           value={search}
           onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
         />
         {search && (
           <button class="btn xs ghost" onClick={() => setSearch('')}>
-            Limpar
+            {t('panes.common.clear')}
           </button>
         )}
       </div>
@@ -211,28 +212,28 @@ export function ConnectionsManager(props: ConnectionsManagerProps) {
       <div class="conn-manager-body">
         {groups.active.length > 0 && (
           <div class="conn-group">
-            <div class="conn-group-title">Sessões SFTP Ativas ({groups.active.length})</div>
+            <div class="conn-group-title">{t('panes.connections.group.active', { count: groups.active.length })}</div>
             {groups.active.map(renderHostRow)}
           </div>
         )}
 
         {groups.orcaRemotes.length > 0 && (
           <div class="conn-group">
-            <div class="conn-group-title">Servidores Orca Remotos ({groups.orcaRemotes.length})</div>
+            <div class="conn-group-title">{t('panes.connections.group.orcaRemotes', { count: groups.orcaRemotes.length })}</div>
             {groups.orcaRemotes.map(renderHostRow)}
           </div>
         )}
 
         {groups.sshHosts.length > 0 && (
           <div class="conn-group">
-            <div class="conn-group-title">Hosts SSH & ~/.ssh/config ({groups.sshHosts.length})</div>
+            <div class="conn-group-title">{t('panes.connections.group.sshHosts', { count: groups.sshHosts.length })}</div>
             {groups.sshHosts.map(renderHostRow)}
           </div>
         )}
 
         {groups.manual.length > 0 && (
           <div class="conn-group">
-            <div class="conn-group-title">Conexões Manuais Salvas ({groups.manual.length})</div>
+            <div class="conn-group-title">{t('panes.connections.group.manual', { count: groups.manual.length })}</div>
             {groups.manual.map(renderHostRow)}
           </div>
         )}
@@ -240,8 +241,8 @@ export function ConnectionsManager(props: ConnectionsManagerProps) {
         {filtered.length === 0 && (
           <div class="empty-state">
             <Icon name="server" size={24} />
-            <h3>Nenhum host encontrado</h3>
-            <p>Clique em "+ Nova conexão" para adicionar um servidor SSH/SFTP manualmente.</p>
+            <h3>{t('panes.connections.emptyTitle')}</h3>
+            <p>{t('panes.connections.emptyHint', { action: t('panes.common.newConnection') })}</p>
           </div>
         )}
       </div>
