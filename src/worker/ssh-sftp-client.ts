@@ -42,6 +42,7 @@ import {
   type StrictHostKeyChecking
 } from './ssh-config.ts'
 import { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS, type TailHandle } from './transport-types.ts'
+import { guardSftpRequests } from './sftp-request-guard.ts'
 
 export { type RemoteStat, type RemoteTransport, SFTP_OPEN_FLAGS }
 
@@ -348,6 +349,14 @@ async function createOpenSshSftpSession(sshTarget: OpenSshTarget): Promise<{
 
     proc.stderr.on('data', (chunk: Buffer) => {
       stderrText += chunk.toString('utf8')
+    })
+
+    // Writing to ssh after it died fails with EPIPE; without a listener that error kills the worker.
+    // The EPIPE itself says nothing about why ssh ended: make sure 'close' follows and decide there.
+    // Before the session is ready, 'close' reports ssh's stderr (for example a rejected host key);
+    // afterwards, the transport rejects its pending requests.
+    proc.stdin.on('error', () => {
+      if (!proc.killed) proc.kill()
     })
 
     proc.stdout.on('data', (chunk: Buffer) => {
@@ -682,6 +691,9 @@ export class SshSftpTransport implements RemoteTransport {
   readonly hostName: string
   readonly mode: 'openssh-sftp' | 'ssh2-sftp'
   private _alive = true
+  private closed = false
+  /** Rejecters of the SFTP requests that have been sent and not answered yet. */
+  private readonly pendingRequests = new Set<(err: Error) => void>()
   private readonly sftp: SftpLike
   private readonly execCommand: (cmd: string) => Promise<string>
   private readonly streamCommand: (
@@ -708,13 +720,39 @@ export class SshSftpTransport implements RemoteTransport {
     this.hostId = params.hostId
     this.hostName = params.hostName
     this.mode = params.mode
-    this.sftp = params.sftp
+    this.sftp = this.guardRequests(params.sftp)
     this.execCommand = params.execCommand
     this.streamCommand = params.streamCommand
     this.destroyFn = params.destroy
-    params.onClose(() => {
-      this._alive = false
+    params.onClose(() => this.markClosed())
+    params.sftp.once('end', () => this.markClosed())
+    params.sftp.once('close', () => this.markClosed())
+  }
+
+  /**
+   * Once the session is closed, an SFTP request is never answered: OpenSSH mode drops it because
+   * ssh's stdin is gone, and after destroy() ssh2 still reports it as sent. Wrap every request so
+   * that closing the session rejects all pending ones and later ones fail at once, instead of
+   * leaving callers such as transfers (and their queue slots) waiting forever.
+   */
+  private guardRequests(raw: SftpLike): SftpLike {
+    return guardSftpRequests(raw, {
+      isClosed: () => this.closed,
+      closedError: () => this.closedError(),
+      pendingRequests: this.pendingRequests
     })
+  }
+
+  private closedError(): Error {
+    return new Error(t('worker.ssh.connectionClosed', { name: this.hostName }))
+  }
+
+  private markClosed(): void {
+    this._alive = false
+    if (this.closed) return
+    this.closed = true
+    const err = this.closedError()
+    for (const reject of [...this.pendingRequests]) reject(err)
   }
 
   get isAlive(): boolean {
@@ -1270,7 +1308,7 @@ export class SshSftpTransport implements RemoteTransport {
   }
 
   destroy(): void {
-    this._alive = false
+    this.markClosed()
     this.destroyFn()
   }
 }
